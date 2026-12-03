@@ -4710,8 +4710,8 @@ dependencies = [
 
 [[package]]
 name = "yantrikdb"
-version = "0.23.6"
-source = "git+https://github.com/yantrikos/yantrikdb.git?rev=9e5a107365fc98170c65063129451715b9e3b8d8#9e5a107365fc98170c65063129451715b9e3b8d8"
+version = "0.26.0"
+source = "git+https://github.com/yantrikos/yantrikdb.git?rev=49d2c9732b42d7bb1a5be8b7dd4cd323a3c2ce58#49d2c9732b42d7bb1a5be8b7dd4cd323a3c2ce58"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -4755,7 +4755,7 @@ dependencies = [
 
 [[package]]
 name = "yantrikdb-server"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "argon2",

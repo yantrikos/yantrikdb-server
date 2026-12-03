@@ -5,6 +5,32 @@ All notable changes to `yantrikdb-server` are recorded here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] — 2026-12-02
+
+Engine pin `0.23.6` → **`0.26.0`**, pinned to the commit tag v0.26.0 names (`49d2c97`). This crosses
+three engine releases; see their notes for detail
+([0.24.0](https://github.com/yantrikos/yantrikdb/releases/tag/v0.24.0),
+[0.25.0](https://github.com/yantrikos/yantrikdb/releases/tag/v0.25.0),
+[0.26.0](https://github.com/yantrikos/yantrikdb/releases/tag/v0.26.0)).
+
+### Upgrading
+
+- **Schema v54 → v55, applied automatically when a tenant database is first opened by this release.** It adds
+  one nullable column (`consolidation_members.prior_importance`). There is no down-migration. An older server
+  can still open a v55 file; it never lowers the stored version.
+- **Mixed-version clusters:** a replica still on 0.21.x skips the engine's new `consolidation_restore` op, as it
+  skips every unknown op type. Upgrade every node.
+
+### Changed — from the engine
+
+- A write waits for another connection's write lock instead of failing at once (0.24.0).
+- Engine fixes from 0.25.0, among them: `recall(top_k=1)` returns the best match
+  instead of a keyword-reserved one; `what_changed_since()` reports the chain status of a record created and
+  superseded in the same window; `resolve_conflict(strategy="merge")` writes the merged record once; a record
+  id is never admitted as a graph entity; `contradicts` links show up in recall's `disputed_with`.
+- 0.26.0 adds an opt-in rerank stage to the engine. The server does not attach a reranker, so recall through
+  the server is unchanged.
+
 ## [0.21.0] — 2026-11-22
 
 Engine pin `0.23.5` → **`0.23.6`** (schema unchanged at 54; no migration runs on open), pinned to the commit tag

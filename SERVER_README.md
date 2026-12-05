@@ -2,7 +2,7 @@
 
 A cognitive memory database server with native wire protocol, HTTP gateway, built-in embeddings, automatic failover, and openraft-based replication.
 
-> **Status**: v0.20.0 — production-grade replication, multi-node failover, three binaries. See [CHANGELOG.md](CHANGELOG.md) for full release history.
+> **Status**: v0.22.0 — production-grade replication, multi-node failover, three binaries. See [CHANGELOG.md](CHANGELOG.md) for full release history.
 
 ## What it is
 
@@ -48,6 +48,11 @@ echo "$TOKEN" > token.txt
 yantrikdb serve --data-dir ./data
 # Wire protocol on :7437, HTTP on :7438
 ```
+
+The default `[embedding] strategy = "builtin"` embedder needs the ONNX Runtime shared
+library on the host; `yantrikdb serve` prints exact install steps per OS if it's missing
+or the wrong version. The Docker image bundles ONNX Runtime already, so
+`docker run ghcr.io/yantrikos/yantrikdb` needs no separate install.
 
 In another terminal:
 
@@ -194,8 +199,8 @@ cert_path = "/etc/yantrikdb/cert.pem"
 key_path = "/etc/yantrikdb/key.pem"
 
 [embedding]
-strategy = "builtin"    # or "client_only"
-dim = 384               # all-MiniLM-L6-v2 dimension
+strategy = "builtin"    # or "auto" (Docker image default since v0.21.0) or "client_only"
+dim = 384               # all-MiniLM-L6-v2 dimension; "auto" decides the embedder (and dim) from the data volume instead
 
 [background]
 consolidation_interval_minutes = 30
@@ -274,8 +279,8 @@ curl -X POST http://192.168.4.180:7438/v1/recall \
 ## Python SDK
 
 ```bash
-pip install httpx msgpack
-# Use sdk/python/yantrikdb (or vendor it into your project)
+pip install 'yantrikdb-client[embed]'
+# The SDK moved to its own repo: https://github.com/yantrikos/yantrikdb-client
 ```
 
 ```python

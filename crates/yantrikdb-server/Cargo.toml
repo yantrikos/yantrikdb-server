@@ -32,7 +32,7 @@ path = "src/main.rs"
 # 0.12.x `recall_as_of` (bitemporal, surfaced via /v1/temporal/as_of in RFC 032)
 # + chunked embeddings + recency-wall-down; the EXPLAIN surface (0.13.1) is still
 # unsurfaced. Engine owns no timer thread — host drives run_maintenance_cycle().
-yantrikdb = { version = "0.26.0", git = "https://github.com/yantrikos/yantrikdb.git", rev = "49d2c9732b42d7bb1a5be8b7dd4cd323a3c2ce58", features = ["embedder-download"] }
+yantrikdb = { version = "0.26.0", git = "https://github.com/yantrikos/yantrikdb.git", rev = "bdfd450265cff77752db53d2a2d44508dcd1e81b", features = ["embedder-download"] }
 yantrikdb-protocol = { version = "0.1.0", path = "../yantrikdb-protocol" }
 
 # Async runtime
@@ -57,7 +57,7 @@ tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
 clap = { version = "4", features = ["derive", "env"] }
 
 # Data
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bincode = "1"

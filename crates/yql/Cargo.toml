@@ -1,6 +1,6 @@
 [package]
 name = "yql"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Interactive REPL client for YantrikDB cognitive memory database — like psql for AI memory"
 license = "MIT"

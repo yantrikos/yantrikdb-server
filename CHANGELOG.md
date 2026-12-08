@@ -5,6 +5,49 @@ All notable changes to `yantrikdb-server` are recorded here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] — 2026-12-08
+
+Engine pin `0.26.0` → **`0.27.0`**, pinned to the commit tag v0.27.0 names (`adc0acb`). With this release
+`cargo audit` reports **no vulnerabilities**: the weekly Security Audit workflow, failing since mid-November,
+is green again. See the engine's
+[0.27.0 notes](https://github.com/yantrikos/yantrikdb/releases/tag/v0.27.0).
+
+### Upgrading
+
+- **Schema unchanged (v55).** A 0.22.x data directory opens as it is.
+- **Rust:** the server's own `rusqlite` moves 0.37 → 0.43 with the engine (one `libsqlite3-sys` per process),
+  with `fallible_uint` enabled so `usize`/`u64` parameters behave as before.
+- **Docker:** `:latest` now moves only on a release tag (see below). This release is the first to set it
+  under that rule.
+
+### Security
+
+- **SQLite 3.54** (RUSTSEC-2026-0459, CVE-2026-119375) and **`ed25519-dalek` 3 / `curve25519-dalek` 5.1**
+  (RUSTSEC-2026-0620), through the engine (#115). These were the last two advisories.
+- **Lockfile pass for the other 30 advisories (#114):** openssl, quinn, rustls, rustls-webpki, webpki-roots,
+  h2, url, crossbeam-epoch, zstd and others, plus all 12 unsound warnings and the 3 yanked crates. `Cargo.lock`
+  only; 24 entries moved.
+
+### Changed
+
+- **Docker images are published only for a release tag (#116).** A push to `main` or `server` still builds all
+  three images for amd64 and arm64, but no longer logs in or pushes. A `v*` tag pushes `:X.Y.Z`, `:X.Y`, `:X`,
+  and `:latest` when the tag has no `-`. Before, every merge to `main` moved `:latest`, which the compose files,
+  Kubernetes manifests and README all pull.
+- **`yql` 0.2.0 on crates.io.** The crate stayed at 0.1.0 after its first publish (2026-04-06), so the commands
+  and output formatting added on 2026-04-29 never reached `cargo install yql`; the binaries attached to each
+  release were current. No code change in this release.
+
+### Changed — from the engine
+
+- `recall` with a large `top_k` is much faster (engine #378): on a 9.5k-record store a `top_k=100` recall went
+  from 3.9 s to 0.4 s, with the same results.
+- `think()` no longer builds bridge or hub patterns on record ids or generic tokens, and revives a stale pattern
+  found again instead of duplicating it (engine #324, #382, #383).
+- A redundancy-check failure inside `think()` names the namespace it could not read (engine #377).
+- The engine's other changes (standing-instruction extraction, the ranking learner, cognitive-node persistence,
+  namespaced observer intake) are in code paths this server does not call.
+
 ## [0.22.0] — 2026-12-02
 
 Engine pin `0.23.6` → **`0.26.0`**, pinned to the commit tag v0.26.0 names (`49d2c97`). This crosses

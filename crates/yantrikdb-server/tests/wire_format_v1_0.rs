@@ -109,6 +109,7 @@ fn update_memory_patch_v1_0_wire_format() {
         valence: None,
         certainty: None,
         metadata_patch: Some(serde_json::json!({"tag": "x"})),
+        reason: None,
     };
     let actual = serde_json::to_string(&m).expect("serialize");
     let expected = r#"{"kind":"UpdateMemoryPatch","rid":"mem_test_2","text":"updated","importance":0.7,"valence":null,"certainty":null,"metadata_patch":{"tag":"x"}}"#;
@@ -335,6 +336,7 @@ fn variant_feature_flags_match_registry() {
             valence: None,
             certainty: None,
             metadata_patch: None,
+            reason: None,
         },
         MemoryMutation::TombstoneMemory {
             rid: "x".into(),

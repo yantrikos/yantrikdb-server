@@ -6797,10 +6797,95 @@ async fn trigger_prune(
     Ok(Json(json!({ "report": report, "node_local": true })))
 }
 
-// ── correct (#82) — deferred (maps to UpdateMemoryPatch = NotYetWired) ─────
+// ── correct (#82) — wired through the replicated mutation path ─────────────
+//
+// POST /v1/correct applies an in-place correction to one memory: same rid,
+// a revision row appended by the engine. The body mirrors the embedded
+// `correct` arguments: `rid` and `reason` are required (the engine treats
+// the reason as a load-bearing audit field); at least one of `new_text`,
+// `metadata_merge`, `new_importance`, `new_valence` must be present.
+// `certainty` exists in the mutation grammar but the engine has no
+// certainty path in `correct` yet, so the handler rejects it with a 400
+// instead of letting it be dropped downstream.
+async fn correct_memory(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, AppError> {
+    let _timer = crate::metrics::HandlerTimer::new("correct");
+    check_writable(&state)?;
+    let (db_id, _engine) = resolve_engine(
+        &state,
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+    )?;
+    let rid: String = body["rid"]
+        .as_str()
+        .ok_or_else(|| app_error(StatusCode::BAD_REQUEST, "missing 'rid'"))?
+        .into();
+    let reason: String = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| app_error(StatusCode::BAD_REQUEST, "missing 'reason'"))?
+        .into();
+    let text = body
+        .get("new_text")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let metadata_patch = body.get("metadata_merge").cloned();
+    let importance = body.get("new_importance").and_then(|v| v.as_f64());
+    let valence = body.get("new_valence").and_then(|v| v.as_f64());
+    let certainty = body.get("certainty").and_then(|v| v.as_f64());
+    if certainty.is_some() {
+        // Engine `correct` has no certainty path yet. Reject at the
+        // edge: committing the mutation would strand the field in the
+        // applier, and a tolerated apply error there reads as success.
+        return Err(app_error(
+            StatusCode::BAD_REQUEST,
+            "'certainty' corrections are not supported by /v1/correct yet",
+        ));
+    }
+    if text.is_none()
+        && metadata_patch.is_none()
+        && importance.is_none()
+        && valence.is_none()
+    {
+        return Err(app_error(
+            StatusCode::BAD_REQUEST,
+            "nothing to correct: supply at least one of 'new_text', \
+             'metadata_merge', 'new_importance', 'new_valence'",
+        ));
+    }
 
-async fn correct_deferred() -> AppResult {
-    Err(deferred_over_http("correct"))
+    // Route UpdateMemoryPatch through commit_log so the mutation
+    // replicates to followers via openraft (cluster) or applies inline
+    // via LocalSqliteSubmitter (single-node). Engine state is updated
+    // by the applier dispatch (engine.correct).
+    let mutation = crate::commit::MemoryMutation::UpdateMemoryPatch {
+        rid: rid.clone(),
+        text,
+        importance,
+        valence,
+        certainty,
+        metadata_patch,
+        reason: Some(reason),
+    };
+
+    let receipt = state
+        .commit_log
+        .commit(
+            crate::commit::TenantId::new(db_id),
+            mutation,
+            crate::commit::CommitOptions::default(),
+        )
+        .await
+        .map_err(commit_error_to_app_error)?;
+
+    Ok(Json(json!({
+        "rid": rid,
+        "found": true,
+        "log_index": receipt.log_index,
+    })))
 }
 
 /// Build the Axum router.
@@ -6884,8 +6969,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/triggers/history", get(trigger_history))
         .route("/v1/triggers/prune", post(trigger_prune))
         .route("/v1/triggers/{id}/{action}", post(trigger_lifecycle))
-        // correct (#82) — global write, no replicated path yet → deferred 501
-        .route("/v1/correct", post(correct_deferred))
+        // correct (#82) — wired via UpdateMemoryPatch through commit_log
+        .route("/v1/correct", post(correct_memory))
         .route("/v1/relate", post(relate))
         .route("/v1/claim", post(ingest_claim))
         .route("/v1/claims", get(get_claims))
@@ -7047,7 +7132,6 @@ mod issue83_parity_tests {
             (category_reset_deferred().await, "category.reset"),
             (procedure_learn_deferred().await, "procedure.learn"),
             (procedure_reinforce_deferred().await, "procedure.reinforce"),
-            (correct_deferred().await, "correct"),
         ];
         for (result, op) in cases {
             let (status, Json(body)) = result.expect_err("deferred write must be Err");
@@ -10200,5 +10284,172 @@ mod studio_embed_tests {
                 "inline <script> in index.html: {head}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod correct_e2e {
+    use super::e2e_test_support::{build_fixture_with_dim, post_body, E2eFixture};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    /// The tenant's live engine — the same instance the router resolves.
+    fn engine_of(fx: &E2eFixture) -> Arc<yantrikdb::YantrikDB> {
+        let rec = fx
+            .state
+            .control
+            .lock()
+            .get_database(&fx.tenant_namespace)
+            .expect("control lookup")
+            .expect("tenant row exists");
+        fx.state.pool.get_engine(&rec).expect("engine loads")
+    }
+
+    fn emb64(seed: f32) -> Vec<f32> {
+        (0..64).map(|i| ((i as f32) * 0.1 + seed).sin()).collect()
+    }
+
+    async fn remember_one(fx: &E2eFixture) -> String {
+        let body = json!({
+            "text": "the meeting is on tuesday",
+            "embedding": emb64(0.3),
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/remember",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            200,
+            "remember body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        v["rid"].as_str().expect("rid").to_string()
+    }
+
+    #[tokio::test]
+    async fn correct_requires_bearer() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let (status, _) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            None,
+            r#"{"rid":"x","reason":"user_request","new_importance":0.5}"#,
+        )
+        .await;
+        assert_eq!(status, 401);
+    }
+
+    #[tokio::test]
+    async fn correct_updates_importance_in_place_and_appends_revision() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let body = json!({
+            "rid": rid,
+            "reason": "user_request",
+            "new_importance": 0.95,
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            200,
+            "correct body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(v["rid"], json!(rid));
+        assert_eq!(v["found"], json!(true));
+
+        // Same rid, patched field, exactly one revision row: the
+        // correction is in place, not a forget + remember pair.
+        let engine = engine_of(&fx);
+        let mem = engine.get(&rid).expect("get").expect("row exists");
+        assert!(
+            (mem.importance - 0.95).abs() < 1e-9,
+            "importance patched in place; got {}",
+            mem.importance
+        );
+        let revisions: i64 = engine
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM record_revisions WHERE rid = ?1",
+                rusqlite::params![rid],
+                |row| row.get(0),
+            )
+            .expect("revision count");
+        assert_eq!(revisions, 1, "correct appends exactly one revision row");
+    }
+
+    #[tokio::test]
+    async fn correct_requires_a_reason() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let body = json!({ "rid": rid, "new_importance": 0.5 });
+        let (status, _) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, 400, "the engine treats the reason as load-bearing");
+    }
+
+    #[tokio::test]
+    async fn correct_requires_something_to_change() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let body = json!({ "rid": rid, "reason": "user_request" });
+        let (status, _) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, 400, "a correction with no patch fields is a no-op");
+    }
+
+    #[tokio::test]
+    async fn correct_rejects_certainty_loudly() {
+        // Engine `correct` has no certainty path yet. The request must
+        // fail at the edge (400), never commit a mutation whose field
+        // would be dropped downstream.
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let before = engine_of(&fx)
+            .get(&rid)
+            .expect("get")
+            .expect("row exists")
+            .importance;
+        let body = json!({
+            "rid": rid,
+            "reason": "user_request",
+            "certainty": 0.5,
+        });
+        let (status, _) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let after = engine_of(&fx)
+            .get(&rid)
+            .expect("get")
+            .expect("row exists")
+            .importance;
+        assert_eq!(before, after, "rejected correct must not change state");
     }
 }

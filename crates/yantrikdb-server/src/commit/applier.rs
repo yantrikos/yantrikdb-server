@@ -456,10 +456,55 @@ fn apply_to_engine(
         }
         // Variants whose RFCs haven't shipped — rejected at apply time
         // exactly as before.
-        MemoryMutation::UpdateMemoryPatch { .. } => Err(ApplyError::NotYetWired {
-            variant: "UpdateMemoryPatch",
-            planned_pr: "RFC 011-A correct semantics",
-        }),
+        MemoryMutation::UpdateMemoryPatch {
+            rid,
+            text,
+            importance,
+            valence,
+            certainty,
+            metadata_patch,
+            reason,
+        } => {
+            // /v1/correct (issue #82): engine `correct` applies the patch
+            // in place — same rid, a revision row appended — and has
+            // supported this since engine v0.7.20. The applier is the
+            // last unwired hop of the replicated path.
+            //
+            // `certainty` has no engine path in `correct` today. The
+            // HTTP handler rejects it with a 400 before commit; if a
+            // certainty-carrying patch still reaches apply (another
+            // producer, a foreign log), fail as an engine failure —
+            // never NotYetWired, which the submitter tolerates and
+            // would turn into a silent no-op, and never a silent drop.
+            if certainty.is_some() {
+                return Err(ApplyError::EngineFailure {
+                    message: format!(
+                        "correct({rid}): certainty patches are not supported by engine correct() yet"
+                    ),
+                });
+            }
+            // The engine requires a non-empty reason. Wire 1.2+ payloads
+            // carry one from the HTTP handler; v1.0 / v1.1 payloads
+            // predate the field, so replaying a legacy log substitutes a
+            // stable default instead of failing on a field that did not
+            // exist when the entry was written.
+            let reason = reason
+                .as_deref()
+                .unwrap_or("cluster replication: correct via UpdateMemoryPatch");
+            engine
+                .correct(
+                    rid,
+                    text.as_deref(),
+                    metadata_patch.as_ref(),
+                    *importance,
+                    *valence,
+                    reason,
+                )
+                .map_err(|e| ApplyError::EngineFailure {
+                    message: format!("correct({rid}): {e}"),
+                })?;
+            Ok(())
+        }
         MemoryMutation::PurgeMemory { .. } => Err(ApplyError::NotYetWired {
             variant: "PurgeMemory",
             planned_pr: "RFC 011 PR-3",

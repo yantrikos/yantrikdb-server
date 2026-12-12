@@ -33,7 +33,7 @@ expose. See RFC 032.
 | **procedure** | **read-only over HTTP** | read: `POST /v1/procedures/surface` · deferred: `POST /v1/procedures` (learn), `POST /v1/procedures/{rid}/reinforce` |
 | **conversation** | **node-local** | read: `GET /v1/conversation/{ns}/recent` · node-local writes: `POST`/`DELETE /v1/conversation/{ns}` |
 | **trigger** | **node-local** | reads: `GET /v1/triggers`, `GET /v1/triggers/history` · node-local: `POST /v1/triggers/{id}/{acknowledge\|deliver\|act\|dismiss}`, `POST /v1/triggers/prune` |
-| **correct** (#82) | **deferred (501)** | `POST /v1/correct` — maps to `UpdateMemoryPatch`, not yet wired in the applier |
+| **correct** (#82) | **wired** | `POST /v1/correct` — maps to `UpdateMemoryPatch`, applied via engine `correct`; `certainty` rejected (400) until the engine grows a certainty path |
 
 ## Node-local families — the semantic
 
@@ -47,8 +47,9 @@ expose. See RFC 032.
 
 ## Deferred writes — the path forward
 
-`task`, `category`, `procedure.learn`, and `correct` become fully cluster-correct
+`task`, `category`, and `procedure.learn` become fully cluster-correct
 over HTTP once they have replicated mutation grammar (new `MemoryMutation`
-variants + follower apply paths). Until then they return `501` with
+variants + follower apply paths). `correct` got its grammar and apply path
+with the #82 wiring (`UpdateMemoryPatch.reason`, wire 1.2+). Until then they return `501` with
 `deferred: true` rather than silently diverging. Tracked as the RFC 032
 follow-up.

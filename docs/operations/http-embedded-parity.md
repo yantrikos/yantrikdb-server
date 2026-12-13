@@ -49,7 +49,7 @@ expose. See RFC 032.
 
 `task`, `category`, and `procedure.learn` become fully cluster-correct
 over HTTP once they have replicated mutation grammar (new `MemoryMutation`
-variants + follower apply paths). `correct` got its grammar and apply path
-with the #82 wiring (`UpdateMemoryPatch.reason`, wire 1.2+). Until then they return `501` with
-`deferred: true` rather than silently diverging. Tracked as the RFC 032
-follow-up.
+variants + follower apply paths). Until then they return `501` with
+`deferred: true` rather than silently diverging. `correct` got its grammar
+and apply path with the #82 wiring (`UpdateMemoryPatch.reason`, wire 1.2+).
+Tracked as the RFC 032 follow-up.

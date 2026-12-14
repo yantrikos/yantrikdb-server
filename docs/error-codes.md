@@ -154,6 +154,24 @@ succeeded, but the read landed on a node that hasn't caught up.
 
 ---
 
+## 413 Payload Too Large
+
+### `write_exceeds_delta_capacity`
+
+One atomic write needs more fresh vector slots than the engine's delta
+tier can ever hold. Today that is a keyed `/v1/remember/batch` (any
+item carries an `idempotency_key`, or the batch has one) with more new
+items than `YANTRIKDB_DELTA_MAX` (default 256). Nothing was written.
+The `hint` names the limit. Engine 0.29.0 and later; before that the
+engine answered this case with a retryable backpressure error, and the
+server returned it as a 500.
+
+- Retryable: no, not as sent. The same request fails the same way every time
+- Client action: split the batch into writes of at most the limit named
+  in the `hint`; an operator can raise `YANTRIKDB_DELTA_MAX`
+
+---
+
 ## 426 Upgrade Required
 
 ### `version_upgrade`

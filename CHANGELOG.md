@@ -5,6 +5,58 @@ All notable changes to `yantrikdb-server` are recorded here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.0] — 2026-12-14
+
+Engine pin `0.27.0` → **`0.29.0`**, pinned to the commit tag v0.29.0 names (`6bdb2c5`). This crosses two
+engine releases; see their notes
+([0.28.0](https://github.com/yantrikos/yantrikdb/releases/tag/v0.28.0),
+[0.29.0](https://github.com/yantrikos/yantrikdb/releases/tag/v0.29.0)). 0.28.0 alone is not a safe stop: it
+can hang in `stats()` and `think()` (engine #416, fixed in 0.29.0).
+
+### Upgrading
+
+- **Schema v55 → v56**, applied when this build first opens a tenant database. It adds the nullable
+  `memories.fact_key` column and its index. Rolling back to server 0.23.0 (engine 0.27.0, v55) on a migrated
+  store has not been tested.
+- **Encrypted data directories:** the first open of each encrypted tenant store scans `memories` once for
+  plaintext fields and seals them, then runs `VACUUM` (engine #398). Expect a slower first open on large stores.
+- **Long records:** the first open drops the window vectors of records that needed 16 windows, because the
+  window layout changed (engine #277). Those records stay findable by their head vector and text.
+- `Cargo.lock` changes only the engine source and this crate's version.
+
+### Changed
+
+- **A keyed batch larger than the engine's delta now gets HTTP 413 `write_exceeds_delta_capacity`.** A
+  `/v1/remember/batch` with any idempotency key goes through the engine's atomic `record_batch`, which needs
+  one delta slot per new item up front. Above `YANTRIKDB_DELTA_MAX` (default 256) new items it can never fit.
+  The engine used to answer with `Backpressure` on every attempt, which this server returned as a 500. Engine
+  0.29.0 refuses it at once with `WriteExceedsDeltaCapacity`, writing nothing. The server maps that to 413 with
+  its own code and a hint naming the limit. Clients should split such batches. Unkeyed batches commit item by
+  item and are not affected. The new code is in `docs/error-codes.md`.
+
+### Changed — from the engine
+
+- **`stats()` and `think()` no longer hang (engine #416).** A lock-order bug in `stats()` could block it, any
+  concurrent write and `think()` forever when an entity-linking write raced it. 0.27.0 has the same `stats()`
+  code; the server calls `stats()` from `/v1/stats`, the memory-quota check on writes, background maintenance and
+  the admin ops view.
+- **Recall is faster on larger stores (engine #418, #419, #420).** The importance fallback lane is bounded and
+  reads vectors from RAM, SQLite's page cache is sized (`YANTRIKDB_SQLITE_CACHE_MB`, default 64 MB per
+  connection), and entity matching on write is indexed. A namespace-scoped recall next to a much larger
+  namespace now gets candidates from its own namespace (engine #414).
+- **Encrypted stores:** records written by the engine's replicated apply paths are sealed (engine #398).
+- The WAL file is capped at 4 MB once a checkpoint completes (engine #403). In its default mode, which this
+  server uses, the engine refuses to open a store if it cannot register its foreign-write commit hook (engine
+  #401).
+- Text conflicts from a swapped token (one language or cloud for another) now need the same relation in both
+  texts, which removes most false conflict flags (engine #417). Forgetting a record expires the pending triggers
+  built from it (engine #389).
+- New summaries from `think()` consolidation are stamped `source = "inference"`, not `"user"` (engine #388).
+  `recall` with `source="user"` no longer returns them.
+- **Named facts (engine 0.28.0):** a metadata `fact_key` is now validated. The keyed HTTP write paths and the
+  wire protocol's writes refuse an invalid key, as a 500 engine error. Unkeyed HTTP writes apply through the
+  commit log, where the engine is lenient: the key stays in the metadata but is not indexed.
+
 ## [0.23.0] — 2026-12-08
 
 Engine pin `0.26.0` → **`0.27.0`**, pinned to the commit tag v0.27.0 names (`adc0acb`). With this release

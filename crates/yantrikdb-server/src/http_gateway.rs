@@ -250,6 +250,40 @@ fn commit_error_to_app_error(err: crate::commit::CommitError) -> AppError {
     }
 }
 
+/// Map an engine error from a direct engine write (the keyed
+/// `/v1/remember` and `/v1/remember/batch` paths) that no earlier match
+/// arm handled.
+///
+/// Engine 0.29.0 (#415, #421): `WriteExceedsDeltaCapacity` means one atomic
+/// write needs more fresh vector slots than the engine's delta tier can
+/// ever hold (`YANTRIKDB_DELTA_MAX`, default 256), for example a keyed
+/// batch of 257 new items. Nothing was written, and sending the same
+/// request again can never succeed, so it is a client error, **413** with
+/// its own code. It must not look like `Backpressure` (transient
+/// saturation, where a retry does succeed): before 0.29.0 the engine
+/// returned `Backpressure` for this case too, and a client that obeyed its
+/// retry hint looped forever.
+///
+/// Everything else keeps the existing 500 `engine error` response.
+fn engine_write_error_to_app_error(e: yantrikdb::YantrikDbError) -> AppError {
+    use crate::api::errors::{api_error_with_hint, ApiErrorCode};
+    match e {
+        yantrikdb::YantrikDbError::WriteExceedsDeltaCapacity { max, .. } => api_error_with_hint(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ApiErrorCode::WriteExceedsDeltaCapacity,
+            e.to_string(),
+            format!(
+                "Not retryable as sent. Split the write into batches of at most {max} new \
+                 items, or have the operator raise YANTRIKDB_DELTA_MAX."
+            ),
+        ),
+        e => app_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("engine error: {e}"),
+        ),
+    }
+}
+
 /// Extract database engine from Bearer token.
 fn resolve_engine(
     state: &AppState,
@@ -1111,10 +1145,7 @@ async fn remember_with_idempotency(
             StatusCode::BAD_REQUEST,
             format!("provenance_inconsistent: {e}"),
         )),
-        Err(e) => Err(app_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("engine error: {e}"),
-        )),
+        Err(e) => Err(engine_write_error_to_app_error(e)),
     }
 }
 
@@ -1522,10 +1553,7 @@ async fn remember_batch_with_idempotency(
             StatusCode::BAD_REQUEST,
             format!("provenance_inconsistent: {e}"),
         )),
-        Err(e) => Err(app_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("engine error: {e}"),
-        )),
+        Err(e) => Err(engine_write_error_to_app_error(e)),
     }
 }
 
@@ -7610,7 +7638,7 @@ pub(crate) mod e2e_test_support {
     /// - no cluster, no openraft, no control runtime — Phase 1 read
     ///   endpoints don't need them and stubs avoid spawning runtimes.
     pub fn build_fixture(tenant_namespace: &str) -> E2eFixture {
-        build_fixture_impl(tenant_namespace, None, None)
+        build_fixture_impl(tenant_namespace, None, None, None)
     }
 
     /// Build a fixture whose tenant engines open with the given embedding
@@ -7619,7 +7647,22 @@ pub(crate) mod e2e_test_support {
     /// can exercise text-query recall (`db.embed`) and `record_text`
     /// end-to-end without a server-side ONNX model.
     pub fn build_fixture_with_dim(tenant_namespace: &str, dim: usize) -> E2eFixture {
-        build_fixture_impl(tenant_namespace, None, Some(dim))
+        build_fixture_impl(tenant_namespace, None, Some(dim), None)
+    }
+
+    /// Build a fixture whose `TenantPool` carries a server-side embedder
+    /// (the engine's bundled, zero-network one, 64-dim), as a production
+    /// server with an embedder configured does. Handlers then embed
+    /// text-only items themselves, e.g. a keyed `/v1/remember/batch`.
+    pub fn build_fixture_with_server_embedder(tenant_namespace: &str) -> E2eFixture {
+        build_fixture_impl(
+            tenant_namespace,
+            None,
+            Some(yantrikdb::embedder::BUNDLED_EMBEDDER_DIM),
+            Some(crate::embedder::ServerEmbedder::Bundled(
+                yantrikdb::embedder::BundledEmbedder::new(),
+            )),
+        )
     }
 
     /// Build a fixture with a cluster context configured — for testing the
@@ -7631,13 +7674,19 @@ pub(crate) mod e2e_test_support {
         role: crate::config::NodeRole,
         secret: &str,
     ) -> E2eFixture {
-        build_fixture_impl(tenant_namespace, Some((role, secret.to_string())), None)
+        build_fixture_impl(
+            tenant_namespace,
+            Some((role, secret.to_string())),
+            None,
+            None,
+        )
     }
 
     fn build_fixture_impl(
         tenant_namespace: &str,
         cluster: Option<(crate::config::NodeRole, String)>,
         embedding_dim: Option<usize>,
+        server_embedder: Option<crate::embedder::ServerEmbedder>,
     ) -> E2eFixture {
         let tmp = tempfile::tempdir().expect("tempdir");
         let data_dir = tmp.path().to_path_buf();
@@ -7666,7 +7715,11 @@ pub(crate) mod e2e_test_support {
             .expect("create_token");
         let control = Arc::new(Mutex::new(control));
 
-        let pool = Arc::new(crate::tenant_pool::TenantPool::new(&cfg, None, None));
+        let pool = Arc::new(crate::tenant_pool::TenantPool::new(
+            &cfg,
+            server_embedder,
+            None,
+        ));
         let workers = crate::background::WorkerRegistry::new(
             &cfg.background,
             &cfg.maintenance,
@@ -9467,7 +9520,10 @@ mod contract_fixture_tests {
 // recall (`db.embed`) and `record_text` work end-to-end.
 #[cfg(test)]
 mod handoff_1b_regressions {
-    use super::e2e_test_support::{build_fixture, build_fixture_with_dim, post_body, E2eFixture};
+    use super::e2e_test_support::{
+        build_fixture, build_fixture_with_dim, build_fixture_with_server_embedder, post_body,
+        E2eFixture,
+    };
     use super::think_command_from_body;
     use crate::command::Command;
     use serde_json::{json, Value};
@@ -9950,6 +10006,134 @@ mod handoff_1b_regressions {
         let text = String::from_utf8_lossy(&resp);
         assert_eq!(status, 400, "got {status}: {text}");
         assert!(text.contains("provenance"), "must name the gate: {text}");
+    }
+
+    // ── Engine 0.29.0 (#415, #421): a write that can never fit ──
+
+    /// The engine's default `delta_max` (`DEFAULT_DELTA_MAX`, private to
+    /// the engine). This test assumes `YANTRIKDB_DELTA_MAX` is unset.
+    const ENGINE_DEFAULT_DELTA_MAX: usize = 256;
+
+    /// Text-only items, so the server embeds them: with client vectors,
+    /// 257 items exceed the 64 KiB request-body cap, and that layer's own
+    /// 413 would answer before the handler runs.
+    fn keyed_batch_body(n: usize, key: &str) -> String {
+        let memories: Vec<Value> = (0..n)
+            .map(|i| json!({"text": format!("{key} capacity probe {i}")}))
+            .collect();
+        let body = json!({"memories": memories, "idempotency_key": key}).to_string();
+        assert!(
+            body.len() < crate::admission::MAX_REQUEST_BODY_BYTES,
+            "test body must stay under the request-body cap"
+        );
+        body
+    }
+
+    #[tokio::test]
+    async fn keyed_batch_over_delta_capacity_is_413_not_retryable() {
+        // A keyed batch goes through the engine's atomic `record_batch`,
+        // which reserves one delta slot per new item before it commits.
+        // One more item than the delta can ever hold used to come back as
+        // engine Backpressure, surfaced as a 500, on every attempt.
+        let fx = build_fixture_with_server_embedder("acme");
+        let engine = engine_of(&fx);
+        let before = engine.stats(None).expect("stats").active_memories;
+
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/remember/batch",
+            Some(&fx.raw_token),
+            &keyed_batch_body(ENGINE_DEFAULT_DELTA_MAX + 1, "too-big"),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&resp);
+        assert_eq!(status, 413, "got {status}: {text}");
+        let v: Value = serde_json::from_slice(&resp).expect("json body");
+        assert_eq!(v["error"]["code"], "write_exceeds_delta_capacity", "{text}");
+        assert!(
+            v["error"]["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&ENGINE_DEFAULT_DELTA_MAX.to_string()),
+            "hint must name the limit: {text}"
+        );
+        assert_eq!(
+            engine.stats(None).expect("stats").active_memories,
+            before,
+            "the refused batch must write nothing"
+        );
+
+        // The same request again: still 413, never a retryable status.
+        let (status, _) = post_body(
+            fx.state.clone(),
+            "/v1/remember/batch",
+            Some(&fx.raw_token),
+            &keyed_batch_body(ENGINE_DEFAULT_DELTA_MAX + 1, "too-big"),
+        )
+        .await;
+        assert_eq!(status, 413);
+
+        // Exactly delta_max new items still fit an empty delta.
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/remember/batch",
+            Some(&fx.raw_token),
+            &keyed_batch_body(ENGINE_DEFAULT_DELTA_MAX, "fits"),
+        )
+        .await;
+        assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&resp));
+        let v: Value = serde_json::from_slice(&resp).expect("json body");
+        assert_eq!(v["count"], ENGINE_DEFAULT_DELTA_MAX);
+    }
+}
+
+#[cfg(test)]
+mod engine_write_error_mapping_tests {
+    use super::engine_write_error_to_app_error;
+    use axum::http::StatusCode;
+    use yantrikdb::YantrikDbError;
+
+    #[test]
+    fn write_exceeds_delta_capacity_maps_to_413_with_code_and_hint() {
+        let (status, body) =
+            engine_write_error_to_app_error(YantrikDbError::WriteExceedsDeltaCapacity {
+                op: "record_batch",
+                needed: 300,
+                max: 256,
+            });
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let v = body.0;
+        assert_eq!(v["error"]["code"], "write_exceeds_delta_capacity");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("300") && message.contains("256"),
+            "{message}"
+        );
+        assert!(v["error"]["hint"].as_str().unwrap().contains("256"));
+    }
+
+    #[test]
+    fn backpressure_is_not_mapped_as_delta_capacity() {
+        // Backpressure is transient and a retry can succeed; it must not
+        // share the non-retryable code or status.
+        let (status, body) = engine_write_error_to_app_error(YantrikDbError::Backpressure {
+            pending: 256,
+            max: 256,
+            retry_after_ms: 50,
+        });
+        assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_ne!(body.0["error"]["code"], "write_exceeds_delta_capacity");
+    }
+
+    #[test]
+    fn other_engine_errors_keep_the_500_engine_error_response() {
+        let (status, body) =
+            engine_write_error_to_app_error(YantrikDbError::InvalidInput("boom".into()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.0["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("engine error:"));
     }
 }
 

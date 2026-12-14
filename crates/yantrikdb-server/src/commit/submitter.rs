@@ -91,7 +91,10 @@ pub trait Submitter: Send + Sync {
 /// 3. Return the receipt unchanged.
 ///
 /// The Applier's `AlreadyApplied` is treated as success — replay
-/// during startup or snapshot-install is normal.
+/// during startup or snapshot-install is normal. A deterministic
+/// not-found (`SkippedNotFound`) is also success at the commit layer:
+/// the entry is durable and permanently inapplicable, so it is recorded
+/// on the receipt instead of becoming a retryable 503.
 pub struct LocalSqliteSubmitter {
     committer: Arc<LocalSqliteCommitter>,
     applier: Arc<dyn Applier>,
@@ -118,7 +121,7 @@ impl Submitter for LocalSqliteSubmitter {
         opts: CommitOptions,
     ) -> Result<CommitReceipt, CommitError> {
         let wait_for_apply = opts.wait_for_apply;
-        let receipt = self
+        let mut receipt = self
             .committer
             .commit(tenant_id, mutation.clone(), opts)
             .await?;
@@ -138,6 +141,15 @@ impl Submitter for LocalSqliteSubmitter {
                 // Replay during boot/snapshot is normal — caller MAY
                 // treat as success per the Applier contract.
                 Err(e) if e.is_idempotent_ok() => {}
+                // Deterministic not-found (target absent, or forgotten
+                // between commit and apply): the committed log entry is a
+                // recorded, permanent no-op — never a 503 for the client
+                // and never a fault. Advance past it, and tell the caller
+                // so a client-visible response can distinguish it from a
+                // real apply.
+                Err(e) if e.is_non_fatal_skip() => {
+                    receipt.skipped_not_found = true;
+                }
                 Err(e) => {
                     return Err(CommitError::StorageFailure {
                         message: format!("apply failed for log_index {}: {e}", receipt.log_index),

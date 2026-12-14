@@ -33,6 +33,14 @@ pub struct CommitReceipt {
     /// `None` if `wait_for_apply: false` was passed and the apply is
     /// still in flight.
     pub applied_at: Option<SystemTime>,
+    /// `true` when the entry committed durably but the applier recorded a
+    /// DETERMINISTIC not-found skip (the target rid did not exist, or a
+    /// forget raced the commit). The log entry is a permanent no-op, not
+    /// an error — but callers that report an outcome to the client must
+    /// tell it apart from a real apply. Defaults to `false` for receipts
+    /// serialized before this field existed.
+    #[serde(default)]
+    pub skipped_not_found: bool,
 }
 
 /// Hook invoked by a committer after every successful commit, so
@@ -448,6 +456,7 @@ mod tests {
             applied_at: Some(
                 SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001),
             ),
+            skipped_not_found: false,
         };
         let json = serde_json::to_string(&r).unwrap();
         let back: CommitReceipt = serde_json::from_str(&json).unwrap();

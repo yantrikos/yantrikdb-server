@@ -33,7 +33,7 @@ expose. See RFC 032.
 | **procedure** | **read-only over HTTP** | read: `POST /v1/procedures/surface` · deferred: `POST /v1/procedures` (learn), `POST /v1/procedures/{rid}/reinforce` |
 | **conversation** | **node-local** | read: `GET /v1/conversation/{ns}/recent` · node-local writes: `POST`/`DELETE /v1/conversation/{ns}` |
 | **trigger** | **node-local** | reads: `GET /v1/triggers`, `GET /v1/triggers/history` · node-local: `POST /v1/triggers/{id}/{acknowledge\|deliver\|act\|dismiss}`, `POST /v1/triggers/prune` |
-| **correct** (#82) | **wired** | `POST /v1/correct` — maps to `UpdateMemoryPatch`, applied via engine `correct`; `certainty` rejected (400) until the engine grows a certainty path |
+| **correct** (#82) | **wired** | `POST /v1/correct` — maps to `UpdateMemoryPatch`, applied via engine `correct`; unknown rid → 404 before commit; a not-found at apply time is a recorded skip, not a fault; `certainty` rejected (400) until the engine grows a certainty path |
 
 ## Node-local families — the semantic
 

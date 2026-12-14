@@ -67,6 +67,20 @@ pub enum ApplyError {
     #[error("(tenant {tenant_id}, log_index {log_index}) already applied")]
     AlreadyApplied { tenant_id: TenantId, log_index: u64 },
 
+    /// The mutation is well-formed but names a memory that does not
+    /// exist (or was forgotten before the correction applied).
+    ///
+    /// Unlike [`ApplyError::EngineFailure`] this is **deterministic**,
+    /// not divergent: every replica that applied the same log prefix
+    /// sees the same absence, so they all skip it identically. Callers
+    /// MUST treat it as a recorded, non-fatal no-op — the committed log
+    /// entry stays durable, but it must never fail-stop the apply
+    /// worker. (Issue #82 review: mapping this to `EngineFailure` let a
+    /// single mistyped rid halt apply on the whole cluster, and handed
+    /// single-node clients a retryable 503 for a permanent condition.)
+    #[error("apply skipped (target not found): {message}")]
+    SkippedNotFound { message: String },
+
     /// The mutation is well-formed but engine-side execution failed.
     /// In production this is a hard error: the log entry is durable
     /// but the state machine couldn't apply it. Treat as divergence
@@ -81,6 +95,7 @@ impl ApplyError {
         match self {
             ApplyError::NotYetWired { .. } => "not_yet_wired",
             ApplyError::AlreadyApplied { .. } => "already_applied",
+            ApplyError::SkippedNotFound { .. } => "skipped_not_found",
             ApplyError::EngineFailure { .. } => "engine_failure",
         }
     }
@@ -89,6 +104,14 @@ impl ApplyError {
     /// (the apply effectively happened or doesn't need to happen).
     pub fn is_idempotent_ok(&self) -> bool {
         matches!(self, ApplyError::AlreadyApplied { .. })
+    }
+
+    /// `true` for a deterministic, non-fatal skip: the target does not
+    /// exist on this node, every replica sees the same absence, and the
+    /// committed entry is a permanent no-op. Callers advance past it —
+    /// it is NOT divergence and must never fail-stop the apply worker.
+    pub fn is_non_fatal_skip(&self) -> bool {
+        matches!(self, ApplyError::SkippedNotFound { .. })
     }
 }
 
@@ -491,19 +514,30 @@ fn apply_to_engine(
             let reason = reason
                 .as_deref()
                 .unwrap_or("cluster replication: correct via UpdateMemoryPatch");
-            engine
-                .correct(
-                    rid,
-                    text.as_deref(),
-                    metadata_patch.as_ref(),
-                    *importance,
-                    *valence,
-                    reason,
-                )
-                .map_err(|e| ApplyError::EngineFailure {
+            match engine.correct(
+                rid,
+                text.as_deref(),
+                metadata_patch.as_ref(),
+                *importance,
+                *valence,
+                reason,
+            ) {
+                Ok(_) => Ok(()),
+                // A rid that does not exist (or was forgotten between the
+                // handler's commit and this apply) is DETERMINISTIC: every
+                // replica sees the same absence and would skip it
+                // identically. Mapping it to `EngineFailure` fail-stops the
+                // whole cluster on a permanent, non-divergent condition, so
+                // surface it as a recorded, non-fatal skip instead.
+                Err(yantrikdb::YantrikDbError::NotFound(detail)) => {
+                    Err(ApplyError::SkippedNotFound {
+                        message: format!("correct({rid}): {detail}"),
+                    })
+                }
+                Err(e) => Err(ApplyError::EngineFailure {
                     message: format!("correct({rid}): {e}"),
-                })?;
-            Ok(())
+                }),
+            }
         }
         MemoryMutation::PurgeMemory { .. } => Err(ApplyError::NotYetWired {
             variant: "PurgeMemory",
@@ -689,6 +723,13 @@ mod tests {
             .metric_label(),
             "engine_failure"
         );
+        assert_eq!(
+            ApplyError::SkippedNotFound {
+                message: "x".into()
+            }
+            .metric_label(),
+            "skipped_not_found"
+        );
     }
 
     #[test]
@@ -710,6 +751,20 @@ mod tests {
             message: "x".into()
         }
         .is_idempotent_ok());
+        // A deterministic not-found is a non-fatal skip, but it is NOT
+        // "idempotent ok" — callers advance past it explicitly.
+        assert!(!ApplyError::SkippedNotFound {
+            message: "x".into()
+        }
+        .is_idempotent_ok());
+        assert!(ApplyError::SkippedNotFound {
+            message: "x".into()
+        }
+        .is_non_fatal_skip());
+        assert!(!ApplyError::EngineFailure {
+            message: "x".into()
+        }
+        .is_non_fatal_skip());
     }
 
     // Compile-time pin: the OpId import keeps mutation.rs and the

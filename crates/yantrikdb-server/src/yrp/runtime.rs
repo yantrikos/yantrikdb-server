@@ -1205,6 +1205,8 @@ impl MutationCommitter for YrpCommitter {
                 log_index: outcome.tenant_log_index,
                 committed_at: applied_at,
                 applied_at: Some(applied_at),
+                skipped_not_found: outcome.status
+                    == super::engine_sink::OutcomeStatus::SkippedNotFound,
             });
         }
         Err(CommitError::StorageFailure {

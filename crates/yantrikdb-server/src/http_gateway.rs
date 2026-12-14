@@ -6812,9 +6812,11 @@ async fn correct_memory(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, AppError> {
+    use crate::api::errors::{api_error, ApiErrorCode};
+
     let _timer = crate::metrics::HandlerTimer::new("correct");
     check_writable(&state)?;
-    let (db_id, _engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -6828,6 +6830,31 @@ async fn correct_memory(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| app_error(StatusCode::BAD_REQUEST, "missing 'reason'"))?
         .into();
+
+    // Wrongly-typed patch fields are a 400, never a silent drop (issue #82
+    // review). `as_str()` / `as_f64()` return `None` on a type mismatch,
+    // which used to make e.g. {"new_text": 5} a 200 no-op that quietly
+    // discarded the text. Reject on presence + type, not on the parsed
+    // value, so a present-but-wrong field cannot masquerade as absent.
+    if matches!(body.get("new_text"), Some(v) if !v.is_string()) {
+        return Err(app_error(
+            StatusCode::BAD_REQUEST,
+            "'new_text' must be a string",
+        ));
+    }
+    if matches!(body.get("new_importance"), Some(v) if !v.is_number()) {
+        return Err(app_error(
+            StatusCode::BAD_REQUEST,
+            "'new_importance' must be a number",
+        ));
+    }
+    if matches!(body.get("new_valence"), Some(v) if !v.is_number()) {
+        return Err(app_error(
+            StatusCode::BAD_REQUEST,
+            "'new_valence' must be a number",
+        ));
+    }
+
     let text = body
         .get("new_text")
         .and_then(|v| v.as_str())
@@ -6835,25 +6862,53 @@ async fn correct_memory(
     let metadata_patch = body.get("metadata_merge").cloned();
     let importance = body.get("new_importance").and_then(|v| v.as_f64());
     let valence = body.get("new_valence").and_then(|v| v.as_f64());
-    let certainty = body.get("certainty").and_then(|v| v.as_f64());
-    if certainty.is_some() {
-        // Engine `correct` has no certainty path yet. Reject at the
-        // edge: committing the mutation would strand the field in the
-        // applier, and a tolerated apply error there reads as success.
+    if body.get("certainty").is_some() {
+        // Engine `correct` has no certainty path yet. Reject on the KEY
+        // (not the parsed value): committing the mutation would strand
+        // the field in the applier, and a tolerated apply error there
+        // reads as success.
         return Err(app_error(
             StatusCode::BAD_REQUEST,
             "'certainty' corrections are not supported by /v1/correct yet",
         ));
     }
-    if text.is_none()
-        && metadata_patch.is_none()
-        && importance.is_none()
-        && valence.is_none()
-    {
+    if text.is_none() && metadata_patch.is_none() && importance.is_none() && valence.is_none() {
         return Err(app_error(
             StatusCode::BAD_REQUEST,
             "nothing to correct: supply at least one of 'new_text', \
              'metadata_merge', 'new_importance', 'new_valence'",
+        ));
+    }
+
+    // Existence pre-check (issue #82 review, blocking item 1's edge
+    // half): an unknown rid must be a clean 404 here, not a committed
+    // log entry that every replica then has to skip at apply time. The
+    // apply-time skip in the applier still covers the race (a forget
+    // lands between this check and the commit), but this turns the
+    // common mistyped-rid case into a permanent, truthful 404 — and is
+    // what makes `found` below reflect reality instead of a constant.
+    let rid_for_check = rid.clone();
+    let engine_for_check = engine.clone();
+    let found = tokio::task::spawn_blocking(move || engine_for_check.get(&rid_for_check))
+        .await
+        .map_err(|e| {
+            app_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("blocking thread join failed: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            app_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("engine get failed: {e}"),
+            )
+        })?
+        .is_some();
+    if !found {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            ApiErrorCode::MemoryNotFound,
+            format!("memory not found: {rid}"),
         ));
     }
 
@@ -6866,7 +6921,9 @@ async fn correct_memory(
         text,
         importance,
         valence,
-        certainty,
+        // Any `certainty` key was rejected above; the engine `correct`
+        // path has no certainty parameter, so nothing is carried here.
+        certainty: None,
         metadata_patch,
         reason: Some(reason),
     };
@@ -6883,7 +6940,12 @@ async fn correct_memory(
 
     Ok(Json(json!({
         "rid": rid,
-        "found": true,
+        // Truthful outcome, not a constant: the pre-check above returned
+        // 404 for an absent rid, but a forget can still land between that
+        // check and apply. When the applier records the deterministic
+        // not-found skip, the correction did NOT take effect, so `found`
+        // must be false rather than reporting a phantom success.
+        "found": !receipt.skipped_not_found,
         "log_index": receipt.log_index,
     })))
 }
@@ -10451,5 +10513,170 @@ mod correct_e2e {
             .expect("row exists")
             .importance;
         assert_eq!(before, after, "rejected correct must not change state");
+    }
+
+    #[tokio::test]
+    async fn correct_unknown_rid_is_404_not_503() {
+        // Issue #82 review, blocking item 1: a correction for a rid that
+        // does not exist is a permanent client error (404) caught at the
+        // edge — not a committed log entry, and not a retryable 503 that
+        // tells the client to retry a permanent condition.
+        let fx = build_fixture_with_dim("acme", 64);
+        let body = json!({
+            "rid": "does-not-exist",
+            "reason": "user_request",
+            "new_importance": 0.5,
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, 404, "body: {}", String::from_utf8_lossy(&resp));
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(v["error"]["code"], json!("memory_not_found"));
+    }
+
+    #[tokio::test]
+    async fn correct_rejects_wrongly_typed_patch_fields() {
+        // Issue #82 review, non-blocking: `new_text` / `new_importance` /
+        // `new_valence` with the wrong JSON type used to be silently
+        // ignored (as_str()/as_f64() return None) while still returning
+        // 200. They must be a 400 and leave state untouched.
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let before = engine_of(&fx)
+            .get(&rid)
+            .expect("get")
+            .expect("row exists")
+            .importance;
+
+        let bodies = [
+            json!({"rid": rid.clone(), "reason": "r", "new_text": 5}),
+            json!({"rid": rid.clone(), "reason": "r", "new_importance": "high"}),
+            json!({"rid": rid.clone(), "reason": "r", "new_valence": [0.1]}),
+        ];
+        for body in bodies {
+            let (status, resp) = post_body(
+                fx.state.clone(),
+                "/v1/correct",
+                Some(&fx.raw_token),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                400,
+                "wrongly-typed field must 400 (body {}: {})",
+                body,
+                String::from_utf8_lossy(&resp)
+            );
+        }
+
+        let after = engine_of(&fx)
+            .get(&rid)
+            .expect("get")
+            .expect("row exists")
+            .importance;
+        assert_eq!(before, after, "rejected requests must not change state");
+    }
+
+    /// Issue #82 review, blocking item 1 (apply-time half): a correction
+    /// whose target is absent must be a recorded, NON-FATAL skip at apply
+    /// time. The pre-check cannot cover a forget that races the commit, so
+    /// this drives the single-node commit path with a nonexistent rid: the
+    /// commit must succeed, the receipt must say it was skipped, and the
+    /// log entry stays durable as a permanent no-op.
+    #[tokio::test]
+    async fn correct_apply_on_missing_rid_is_a_recorded_nonfatal_skip() {
+        use crate::commit::{CommitOptions, MemoryMutation, TenantId};
+        let fx = build_fixture_with_dim("acme", 64);
+        let (db_id, _) =
+            super::resolve_engine(&fx.state, Some(&format!("Bearer {}", fx.raw_token)))
+                .expect("resolve engine");
+
+        let mutation = MemoryMutation::UpdateMemoryPatch {
+            rid: "does-not-exist".into(),
+            text: None,
+            importance: Some(0.5),
+            valence: None,
+            certainty: None,
+            metadata_patch: None,
+            reason: Some("user_request".into()),
+        };
+        let receipt = fx
+            .state
+            .commit_log
+            .commit(TenantId::new(db_id), mutation, CommitOptions::default())
+            .await
+            .expect("a deterministic not-found must not fail the commit");
+        assert!(
+            receipt.skipped_not_found,
+            "receipt must record the skip, not report a phantom apply"
+        );
+    }
+
+    /// The race the pre-check cannot close: the rid exists when the request
+    /// is validated, then a forget lands before the correction applies. The
+    /// engine's `correct` sees a non-active row and returns NotFound; that
+    /// must surface as `skipped_not_found` on the receipt, and the handler's
+    /// `found` flag must be false when the outcome is read back.
+    #[tokio::test]
+    async fn correct_racing_a_forget_is_a_recorded_nonfatal_skip() {
+        use crate::commit::{CommitOptions, MemoryMutation, TenantId};
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let (db_id, engine) =
+            super::resolve_engine(&fx.state, Some(&format!("Bearer {}", fx.raw_token)))
+                .expect("resolve engine");
+        let tenant = TenantId::new(db_id);
+
+        // The forget wins the race.
+        engine.forget(&rid).expect("forget");
+        let watermark_before = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+
+        let mutation = MemoryMutation::UpdateMemoryPatch {
+            rid: rid.clone(),
+            text: None,
+            importance: Some(0.9),
+            valence: None,
+            certainty: None,
+            metadata_patch: None,
+            reason: Some("user_request".into()),
+        };
+        let receipt = fx
+            .state
+            .commit_log
+            .commit(tenant, mutation, CommitOptions::default())
+            .await
+            .expect("a correction racing a forget must not fail the commit");
+        assert!(
+            receipt.skipped_not_found,
+            "the losing correction must be recorded as a skip"
+        );
+        // The durable log entry remains — a permanent, deterministic no-op —
+        // and the skip advances the tenant watermark like any other entry.
+        let watermark_after = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+        assert_eq!(watermark_after, watermark_before + 1);
+        // The tombstone stays in the table for audit; `get` still returns
+        // it, but it is no longer active (which is what made `correct`
+        // deterministically skip).
+        let row = engine
+            .get(&rid)
+            .expect("get")
+            .expect("tombstoned row remains for audit");
+        assert_ne!(row.consolidation_status, "active");
     }
 }

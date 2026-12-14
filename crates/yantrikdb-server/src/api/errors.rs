@@ -96,6 +96,13 @@ pub enum ApiErrorCode {
     /// Replica has not yet applied the requested `min_seq`. Retryable.
     ReplicaBehind,
 
+    // ── 413 Payload Too Large ─────────────────────────────────────────
+    /// One atomic write needs more fresh vector slots than the engine's
+    /// delta tier can ever hold (engine 0.29.0 `WriteExceedsDeltaCapacity`,
+    /// e.g. a keyed batch above `YANTRIKDB_DELTA_MAX`, default 256).
+    /// Nothing was written. Not retryable as sent: split the batch.
+    WriteExceedsDeltaCapacity,
+
     // ── 426 Upgrade Required ──────────────────────────────────────────
     /// Wire-version mismatch in a rolling upgrade.
     VersionUpgrade,
@@ -150,6 +157,7 @@ impl ApiErrorCode {
             Self::OpIdCollision => "op_id_collision",
             Self::UnexpectedLogIndex => "unexpected_log_index",
             Self::ReplicaBehind => "replica_behind",
+            Self::WriteExceedsDeltaCapacity => "write_exceeds_delta_capacity",
             Self::VersionUpgrade => "version_upgrade",
             Self::RateLimited => "rate_limited",
             Self::InternalError => "internal_error",
@@ -242,6 +250,7 @@ mod tests {
             ApiErrorCode::OpIdCollision,
             ApiErrorCode::UnexpectedLogIndex,
             ApiErrorCode::ReplicaBehind,
+            ApiErrorCode::WriteExceedsDeltaCapacity,
             ApiErrorCode::VersionUpgrade,
             ApiErrorCode::RateLimited,
             ApiErrorCode::InternalError,
@@ -289,6 +298,7 @@ mod tests {
             ApiErrorCode::OpIdCollision,
             ApiErrorCode::UnexpectedLogIndex,
             ApiErrorCode::ReplicaBehind,
+            ApiErrorCode::WriteExceedsDeltaCapacity,
             ApiErrorCode::VersionUpgrade,
             ApiErrorCode::RateLimited,
             ApiErrorCode::InternalError,

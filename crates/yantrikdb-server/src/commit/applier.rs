@@ -75,8 +75,8 @@ pub enum ApplyError {
     /// sees the same absence, so they all skip it identically. Callers
     /// MUST treat it as a recorded, non-fatal no-op — the committed log
     /// entry stays durable, but it must never fail-stop the apply
-    /// worker. (Issue #82 review: mapping this to `EngineFailure` let a
-    /// single mistyped rid halt apply on the whole cluster, and handed
+    /// worker. (Mapping this to `EngineFailure` would let a single
+    /// mistyped rid halt apply on the whole cluster, and would hand
     /// single-node clients a retryable 503 for a permanent condition.)
     #[error("apply skipped (target not found): {message}")]
     SkippedNotFound { message: String },
@@ -93,9 +93,8 @@ pub enum ApplyError {
     /// non-fatal skip — never fail-stop the apply worker for it. The
     /// client-facing difference from a not-found skip is the status:
     /// the request itself was invalid, so the handler answers 400
-    /// with the engine's message (maintainer decision on PR #119,
-    /// Dec 14 2026: extend the SkippedNotFound mechanism to the
-    /// engine's deterministic validation rejections).
+    /// with the engine's message. (The SkippedNotFound mechanism,
+    /// extended to the engine's deterministic validation rejections.)
     #[error("apply skipped (deterministic validation rejection): {message}")]
     SkippedInvalid { message: String },
 
@@ -125,10 +124,13 @@ impl ApplyError {
         matches!(self, ApplyError::AlreadyApplied { .. })
     }
 
-    /// `true` for a deterministic, non-fatal skip: the target does not
-    /// exist on this node, every replica sees the same absence, and the
-    /// committed entry is a permanent no-op. Callers advance past it —
-    /// it is NOT divergence and must never fail-stop the apply worker.
+    /// `true` for a deterministic, non-fatal skip: either the target
+    /// does not exist on this node ([`ApplyError::SkippedNotFound`])
+    /// or the engine deterministically rejected the request itself
+    /// ([`ApplyError::SkippedInvalid`]). Every replica sees the same
+    /// state and reaches the same verdict, and the committed entry is
+    /// a permanent no-op. Callers advance past it — it is NOT
+    /// divergence and must never fail-stop the apply worker.
     pub fn is_non_fatal_skip(&self) -> bool {
         matches!(
             self,
@@ -563,8 +565,7 @@ fn apply_to_engine(
                 // only on the request and the target record, so every
                 // replica reaches it identically — a recorded, non-fatal
                 // skip, NOT divergence. The handler turns it into a 400
-                // with the engine's message (PR #119 maintainer
-                // decision, Dec 14 2026).
+                // with the engine's message.
                 Err(e @ yantrikdb::YantrikDbError::ProvenanceInconsistent { .. }) => {
                     Err(ApplyError::SkippedInvalid {
                         message: format!("correct({rid}): {e}"),

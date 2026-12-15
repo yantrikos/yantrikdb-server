@@ -6316,6 +6316,29 @@ fn deferred_over_http(operation: &str) -> AppError {
     )
 }
 
+/// The cluster-mode 501 for `/v1/correct`: the same documented shape
+/// as [`deferred_over_http`] (RFC 032 — `not_yet_available_over_http`
+/// with `deferred: true`), with the correct-specific reason. Correct
+/// is not a never-wired write like the other deferred operations; it
+/// is wired single-node and refuses in cluster mode until the
+/// engine's deterministic correction command lands.
+fn correct_cluster_deferred() -> AppError {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "error": "not_yet_available_over_http",
+            "operation": "correct",
+            "reason": "/v1/correct is single-node only for now: the replicated \
+                       apply path cannot carry a correction deterministically \
+                       (UpdateMemoryPatch mints a fresh revision id and timestamp \
+                       per apply), so cluster mode refuses it until the engine's \
+                       deterministic correction command lands (next engine minor; \
+                       it did not make 0.30.0).",
+            "deferred": true,
+        })),
+    )
+}
+
 /// Max rows a single parity read may request (review F5 — an unbounded LIMIT
 /// lets one request force a huge scan + allocation). Mirrors the spirit of
 /// recall's `hard_top_k_cap`.
@@ -6808,11 +6831,13 @@ async fn trigger_prune(
 // certainty path in `correct` yet, so the handler rejects it with a 400
 // instead of letting it be dropped downstream.
 //
-// Cluster posture (PR #119 maintainer decision, Dec 14 2026): correct
-// ships single-node only. In cluster mode (YRP or Raft) this returns
-// 501 until the engine gains a deterministic correction command
+// Cluster posture: correct ships single-node only, because a
+// correction is not yet deterministic across replicas
+// (UpdateMemoryPatch mints a fresh revision id and timestamp per
+// apply). In cluster mode (YRP or Raft) this returns 501 until the
+// engine gains a deterministic correction command
 // (caller-supplied revision id, timestamp and expected predecessor;
-// planned for engine 0.30). A `new_text` correction on a node with no
+// planned for the next engine minor — it did not make 0.30.0). A `new_text` correction on a node with no
 // embedder is refused here with a 400 before anything commits, and a
 // deterministic engine validation rejection at apply time
 // (provenance / `confidence_basis`) is recorded in the log as
@@ -6826,30 +6851,27 @@ async fn correct_memory(
     use crate::api::errors::{api_error, ApiErrorCode};
 
     let _timer = crate::metrics::HandlerTimer::new("correct");
-    // Single-node only (PR #119 maintainer decision, Dec 14 2026): the
-    // replicated apply path cannot yet carry a correction
-    // deterministically (UpdateMemoryPatch mints a fresh revision per
-    // apply), so in cluster mode correct refuses loudly with a 501
-    // instead of committing an entry replicas would apply divergently.
-    // The deterministic engine command (engine 0.30) is what unlocks
-    // the cluster path. This check runs BEFORE the writability gate:
-    // on a leaderless cluster the generic gate answers 503, but the
-    // maintainer's spec for this endpoint is a 501 in any cluster mode.
-    if cluster_state_view(&state).is_some() {
-        return Err(app_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "/v1/correct is not available in cluster mode yet: the \
-             replicated apply path cannot carry a deterministic \
-             correction until the engine's deterministic correct \
-             command lands (planned for engine 0.30). Run single-node \
-             to use /v1/correct.",
-        ));
-    }
-    check_writable(&state)?;
+    // Authenticate first: an unauthenticated caller gets a 401 in
+    // every mode, never a mode disclosure (501/503) for a request it
+    // cannot make anyway.
     let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
+    // Single-node only: the replicated apply path cannot yet carry a
+    // correction deterministically (UpdateMemoryPatch mints a fresh
+    // revision per apply), so in cluster mode correct refuses loudly
+    // with the documented deferred 501 instead of committing an entry
+    // replicas would apply divergently. The engine's deterministic
+    // correction command (next engine minor; it did not make 0.30.0)
+    // is what unlocks the cluster path. This check runs BEFORE the
+    // writability gate: on a leaderless cluster the generic gate
+    // answers 503, but this endpoint's contract is a 501 in any
+    // cluster mode.
+    if cluster_state_view(&state).is_some() {
+        return Err(correct_cluster_deferred());
+    }
+    check_writable(&state)?;
     let rid: String = body["rid"]
         .as_str()
         .ok_or_else(|| app_error(StatusCode::BAD_REQUEST, "missing 'rid'"))?
@@ -6861,8 +6883,8 @@ async fn correct_memory(
         .ok_or_else(|| app_error(StatusCode::BAD_REQUEST, "missing 'reason'"))?
         .into();
 
-    // Wrongly-typed patch fields are a 400, never a silent drop (issue #82
-    // review). `as_str()` / `as_f64()` return `None` on a type mismatch,
+    // Wrongly-typed patch fields are a 400, never a silent drop.
+    // `as_str()` / `as_f64()` return `None` on a type mismatch,
     // which used to make e.g. {"new_text": 5} a 200 no-op that quietly
     // discarded the text. Reject on presence + type, not on the parsed
     // value, so a present-but-wrong field cannot masquerade as absent.
@@ -6884,12 +6906,35 @@ async fn correct_memory(
             "'new_valence' must be a number",
         ));
     }
+    // `metadata_merge` must be an object: the engine replaces the
+    // record's metadata wholesale whenever the patch is not an object,
+    // so `null` (or a string, or an array) would silently WIPE the
+    // metadata instead of merging into it.
+    if matches!(body.get("metadata_merge"), Some(v) if !v.is_object()) {
+        return Err(app_error(
+            StatusCode::BAD_REQUEST,
+            "'metadata_merge' must be a JSON object",
+        ));
+    }
 
     let text = body
         .get("new_text")
         .and_then(|v| v.as_str())
         .map(String::from);
     let metadata_patch = body.get("metadata_merge").cloned();
+    // An invalid `fact_key` in the patch must be refused HERE, before
+    // commit: at apply time the engine's rejection of the merged key
+    // surfaces as a generic engine failure, which the submitter turns
+    // into a retryable 503 — while the entry still commits, so every
+    // retry grows the log with an entry that can never apply. This is
+    // the same strict declared-key check the engine runs on the merged
+    // metadata; running it on the patch catches the key the caller
+    // actually sent, with nothing committed.
+    if let Some(patch) = &metadata_patch {
+        if let Err(e) = yantrikdb::fact_key::declared_fact_key(patch) {
+            return Err(app_error(StatusCode::BAD_REQUEST, format!("{e}")));
+        }
+    }
     let importance = body.get("new_importance").and_then(|v| v.as_f64());
     let valence = body.get("new_valence").and_then(|v| v.as_f64());
     if body.get("certainty").is_some() {
@@ -6909,13 +6954,16 @@ async fn correct_memory(
              'metadata_merge', 'new_importance', 'new_valence'",
         ));
     }
-    // No-embedder refusal (PR #119 maintainer decision, Dec 14 2026):
-    // a text correction needs the node's embedder to re-embed the new
-    // text. Whether an embedder is present is node configuration, not
-    // record state, so the refusal happens HERE, before commit —
+    // No-embedder refusal: a text correction needs an embedder to
+    // re-embed the new text, and the check must test the ENGINE that
+    // will apply the correction — the engine attaches its own bundled
+    // or downloaded embedder independently of the server pool, so the
+    // pool's embedder says nothing about whether `engine.correct` can
+    // re-embed. Whether an embedder is present is node configuration,
+    // not record state, so the refusal happens HERE, before commit —
     // nothing is written to the log for a request this node cannot
     // serve.
-    if text.is_some() && state.pool.embedder().is_none() {
+    if text.is_some() && !engine.has_embedder() {
         return Err(app_error(
             StatusCode::BAD_REQUEST,
             "'new_text' corrections require an embedder on this node; \
@@ -6925,16 +6973,25 @@ async fn correct_memory(
         ));
     }
 
-    // Existence pre-check (issue #82 review, blocking item 1's edge
-    // half): an unknown rid must be a clean 404 here, not a committed
-    // log entry that every replica then has to skip at apply time. The
-    // apply-time skip in the applier still covers the race (a forget
-    // lands between this check and the commit), but this turns the
-    // common mistyped-rid case into a permanent, truthful 404 — and is
-    // what makes `found` below reflect reality instead of a constant.
+    // Existence pre-check: an unknown rid must be a clean 404 here,
+    // not a committed log entry that every replica then has to skip
+    // at apply time. The apply-time skip in the applier still covers
+    // the race (a forget lands between this check and the commit),
+    // but this turns the common mistyped-rid case into a permanent,
+    // truthful 404 — and is what makes `found` below reflect reality
+    // instead of a constant.
+    //
+    // The read must be side-effect-free and status-aware, so it uses
+    // `get_memory`, not `get`: `get` returns tombstoned rows (a
+    // forgotten rid would pass as found and commit) and records a
+    // `caller_used` ranking label on every call, so every correction —
+    // including rejected ones — would label the rid, and a successful
+    // one would label it twice. Only a record whose
+    // `consolidation_status` is "active" can be corrected; anything
+    // else (absent, forgotten, consolidated) is a 404 here.
     let rid_for_check = rid.clone();
     let engine_for_check = engine.clone();
-    let found = tokio::task::spawn_blocking(move || engine_for_check.get(&rid_for_check))
+    let existing = tokio::task::spawn_blocking(move || engine_for_check.get_memory(&rid_for_check))
         .await
         .map_err(|e| {
             app_error(
@@ -6945,10 +7002,10 @@ async fn correct_memory(
         .map_err(|e| {
             app_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("engine get failed: {e}"),
+                format!("engine get_memory failed: {e}"),
             )
-        })?
-        .is_some();
+        })?;
+    let found = matches!(&existing, Some(mem) if mem.consolidation_status == "active");
     if !found {
         return Err(api_error(
             StatusCode::NOT_FOUND,
@@ -6983,10 +7040,10 @@ async fn correct_memory(
         .await
         .map_err(commit_error_to_app_error)?;
 
-    // Deterministic validation rejection (PR #119 maintainer decision,
-    // Dec 14 2026): the entry is durable in the log and recorded as
-    // `skipped_invalid`, but the correction did NOT take effect because
-    // the request itself was invalid (provenance / confidence_basis).
+    // Deterministic validation rejection: the entry is durable in the
+    // log and recorded as `skipped_invalid`, but the correction did
+    // NOT take effect because the request itself was invalid
+    // (provenance / confidence_basis).
     // That is a permanent, caller-visible 400 with the engine's own
     // message — not a success-shaped 200 and not a retryable 503.
     if receipt.skipped_invalid {
@@ -10414,7 +10471,8 @@ mod studio_embed_tests {
 #[cfg(test)]
 mod correct_e2e {
     use super::e2e_test_support::{
-        build_fixture, build_fixture_with_cluster, build_fixture_with_dim, post_body, E2eFixture,
+        build_fixture, build_fixture_with_cluster, build_fixture_with_dim,
+        build_fixture_with_server_embedder, post_body, E2eFixture,
     };
     use serde_json::{json, Value};
     use std::sync::Arc;
@@ -10433,6 +10491,34 @@ mod correct_e2e {
 
     fn emb64(seed: f32) -> Vec<f32> {
         (0..64).map(|i| ((i as f32) * 0.1 + seed).sin()).collect()
+    }
+
+    fn emb_dim(seed: f32, dim: usize) -> Vec<f32> {
+        (0..dim).map(|i| ((i as f32) * 0.1 + seed).sin()).collect()
+    }
+
+    /// Seed one record on a fixture whose engine runs at `dim`, with an
+    /// explicit embedding of the matching size.
+    async fn remember_one_dim(fx: &E2eFixture, dim: usize) -> String {
+        let body = json!({
+            "text": "the meeting is on tuesday",
+            "embedding": emb_dim(0.3, dim),
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/remember",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            200,
+            "remember body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        v["rid"].as_str().expect("rid").to_string()
     }
 
     async fn remember_one(fx: &E2eFixture) -> String {
@@ -10516,12 +10602,12 @@ mod correct_e2e {
         assert_eq!(revisions, 1, "correct appends exactly one revision row");
     }
 
-    /// PR #119 maintainer decision (Dec 14 2026), validation probe 1:
-    /// a correction whose merged metadata carries an unknown
-    /// `confidence_basis` is a deterministic engine validation
-    /// rejection. It must be a 400 with the engine's message (not a
-    /// 200, not a retryable 503), the log entry stays durable as a
-    /// recorded `skipped_invalid` no-op, and no revision is appended.
+    /// Validation probe 1: a correction whose merged metadata carries
+    /// an unknown `confidence_basis` is a deterministic engine
+    /// validation rejection. It must be a 400 with the engine's
+    /// message (not a 200, not a retryable 503), the log entry stays
+    /// durable as a recorded `skipped_invalid` no-op, and no revision
+    /// is appended.
     #[tokio::test]
     async fn correct_with_bad_confidence_basis_is_400_and_recorded_skip() {
         use crate::commit::TenantId;
@@ -10586,12 +10672,14 @@ mod correct_e2e {
         assert_eq!(revisions, 0, "a skipped correction appends no revision");
     }
 
-    /// PR #119 maintainer decision (Dec 14 2026), validation probe 2:
-    /// an inference-sourced record cannot be corrected into claiming
-    /// kind=fact without a confirmation/verification basis. Same 400
-    /// posture as probe 1.
+    /// Validation probe 2: an inference-sourced record cannot be
+    /// corrected into claiming kind=fact without a
+    /// confirmation/verification basis. Same 400 posture as probe 1,
+    /// and the same durable-trace contract: the rejected correction
+    /// commits exactly one log entry and appends zero revisions.
     #[tokio::test]
     async fn correct_inference_record_to_fact_is_400() {
+        use crate::commit::TenantId;
         let fx = build_fixture_with_dim("acme", 64);
         // Remember a record whose declared source is inference.
         let body = json!({
@@ -10615,6 +10703,17 @@ mod correct_e2e {
         let v: Value = serde_json::from_slice(&resp).unwrap();
         let rid = v["rid"].as_str().expect("rid").to_string();
 
+        let (db_id, _) =
+            super::resolve_engine(&fx.state, Some(&format!("Bearer {}", fx.raw_token)))
+                .expect("resolve engine");
+        let tenant = TenantId::new(db_id);
+        let watermark_before = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+
         let body = json!({
             "rid": rid,
             "reason": "user_request",
@@ -10633,24 +10732,50 @@ mod correct_e2e {
             "inference claiming fact is a deterministic rejection; body: {}",
             String::from_utf8_lossy(&resp)
         );
+
+        // Same durable-trace contract as the confidence_basis probe:
+        // one log entry, zero revisions.
+        let watermark_after = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+        assert_eq!(
+            watermark_after,
+            watermark_before + 1,
+            "the rejected correction is still a durable log entry"
+        );
+        let engine = engine_of(&fx);
+        let revisions: i64 = engine
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM record_revisions WHERE rid = ?1",
+                rusqlite::params![rid],
+                |row| row.get(0),
+            )
+            .expect("revision count");
+        assert_eq!(revisions, 0, "a skipped correction appends no revision");
     }
 
-    /// PR #119 maintainer decision (Dec 14 2026): a `new_text`
-    /// correction on a node with no embedder is refused at the handler
-    /// with a 400 and NOTHING commits — embedder presence is node
-    /// configuration, so the refusal must not reach the log.
+    /// A `new_text` correction on a node whose ENGINE has no embedder
+    /// is refused at the handler with a 400 and NOTHING commits —
+    /// embedder presence is node configuration, so the refusal must
+    /// not reach the log. The check must test the engine that applies
+    /// the correction, not the server pool: the engine attaches its
+    /// own bundled (dim 64) or downloadable (dim 256) embedder, so a
+    /// dim-128 fixture is the one whose engine really has none — and
+    /// this test asserts that as its precondition instead of assuming
+    /// it from the pool.
     #[tokio::test]
     async fn correct_new_text_without_embedder_is_400_and_commits_nothing() {
         use crate::commit::TenantId;
-        // Dim-64 fixture so the seed remember (explicit 64-dim
-        // embedding) lands; the pool still has no embedder attached,
-        // which is the precondition asserted next.
-        let fx = build_fixture_with_dim("acme", 64);
+        let fx = build_fixture_with_dim("acme", 128);
         assert!(
-            fx.state.pool.embedder().is_none(),
-            "fixture precondition: this node has no embedder"
+            !engine_of(&fx).has_embedder(),
+            "fixture precondition: this fixture's ENGINE has no embedder"
         );
-        let rid = remember_one(&fx).await;
+        let rid = remember_one_dim(&fx, 128).await;
         let (db_id, _) =
             super::resolve_engine(&fx.state, Some(&format!("Bearer {}", fx.raw_token)))
                 .expect("resolve engine");
@@ -10692,9 +10817,66 @@ mod correct_e2e {
         );
     }
 
-    /// PR #119 maintainer decision (Dec 14 2026): /v1/correct ships
-    /// single-node only. In cluster mode it returns 501 until the
-    /// engine's deterministic correct command lands (engine 0.30).
+    /// The positive half of the no-embedder rule: on a node whose
+    /// engine DOES have an embedder, a `new_text` correction applies —
+    /// 200, the text changes, exactly one revision. This is the case
+    /// the pool-based check got wrong: the pool carries no embedder
+    /// requirement for the engine's own bundled one to be attached.
+    #[tokio::test]
+    async fn correct_new_text_with_embedder_applies() {
+        let fx = build_fixture_with_server_embedder("acme");
+        assert!(
+            engine_of(&fx).has_embedder(),
+            "fixture precondition: this fixture's ENGINE has an embedder"
+        );
+        let rid = remember_one(&fx).await;
+        let body = json!({
+            "rid": rid,
+            "reason": "user_request",
+            "new_text": "the meeting is on wednesday",
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            200,
+            "correct body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(v["found"], json!(true));
+
+        let engine = engine_of(&fx);
+        let mem = engine
+            .get_memory(&rid)
+            .expect("get_memory")
+            .expect("row exists");
+        assert_eq!(
+            mem.text, "the meeting is on wednesday",
+            "the correction rewrote the text in place"
+        );
+        let revisions: i64 = engine
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM record_revisions WHERE rid = ?1",
+                rusqlite::params![rid],
+                |row| row.get(0),
+            )
+            .expect("revision count");
+        assert_eq!(revisions, 1, "correct appends exactly one revision row");
+    }
+
+    /// /v1/correct ships single-node only: in cluster mode it returns
+    /// the documented deferred 501 (RFC 032 shape —
+    /// `not_yet_available_over_http` with `deferred: true` and a
+    /// cluster-specific reason) until the engine's deterministic
+    /// correct command lands (next engine minor; it did not make
+    /// 0.30.0). This case covers raft-lite mode.
     #[tokio::test]
     async fn correct_in_cluster_mode_is_501() {
         let fx = build_fixture_with_cluster("acme", crate::config::NodeRole::Voter, "test-master");
@@ -10716,6 +10898,51 @@ mod correct_e2e {
             "cluster mode refuses correct until the deterministic engine command; body: {}",
             String::from_utf8_lossy(&resp)
         );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(
+            v["error"],
+            json!("not_yet_available_over_http"),
+            "the 501 keeps the documented RFC 032 shape; body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        assert_eq!(v["deferred"], json!(true));
+        assert_eq!(v["operation"], json!("correct"));
+        let reason = v["reason"].as_str().expect("reason is a string");
+        assert!(
+            reason.contains("single-node"),
+            "the reason is specific to correct-in-cluster; got: {reason}"
+        );
+    }
+
+    /// The YRP half of the cluster 501: a live YRP node (any role)
+    /// refuses /v1/correct with the same documented shape. Spawns a
+    /// real single-node YRP cluster via the yrp testkit.
+    #[tokio::test]
+    async fn correct_in_yrp_mode_is_501() {
+        use crate::yrp::testkit::{
+            post_json, serial_guard, spawn_cluster, wait_leader, ClusterSpec,
+        };
+        let _guard = serial_guard().await;
+        let (nodes, _dirs) = spawn_cluster(1, ClusterSpec::default()).await;
+        let leader = wait_leader(&[&nodes[0]]).await;
+        let node = &nodes[leader];
+        let (status, v) = post_json(
+            node,
+            "/v1/correct",
+            &json!({
+                "rid": "any-rid",
+                "reason": "user_request",
+                "new_importance": 0.5,
+            }),
+        )
+        .await;
+        assert_eq!(
+            status, 501,
+            "YRP mode refuses correct until the deterministic engine command; body: {v}"
+        );
+        assert_eq!(v["error"], json!("not_yet_available_over_http"));
+        assert_eq!(v["deferred"], json!(true));
+        assert_eq!(v["operation"], json!("correct"));
     }
 
     #[tokio::test]
@@ -10783,10 +11010,10 @@ mod correct_e2e {
 
     #[tokio::test]
     async fn correct_unknown_rid_is_404_not_503() {
-        // Issue #82 review, blocking item 1: a correction for a rid that
-        // does not exist is a permanent client error (404) caught at the
-        // edge — not a committed log entry, and not a retryable 503 that
-        // tells the client to retry a permanent condition.
+        // A correction for a rid that does not exist is a permanent
+        // client error (404) caught at the edge — not a committed log
+        // entry, and not a retryable 503 that tells the client to
+        // retry a permanent condition.
         let fx = build_fixture_with_dim("acme", 64);
         let body = json!({
             "rid": "does-not-exist",
@@ -10807,10 +11034,12 @@ mod correct_e2e {
 
     #[tokio::test]
     async fn correct_rejects_wrongly_typed_patch_fields() {
-        // Issue #82 review, non-blocking: `new_text` / `new_importance` /
-        // `new_valence` with the wrong JSON type used to be silently
-        // ignored (as_str()/as_f64() return None) while still returning
-        // 200. They must be a 400 and leave state untouched.
+        // `new_text` / `new_importance` / `new_valence` with the wrong
+        // JSON type used to be silently ignored (as_str()/as_f64()
+        // return None) while still returning 200. They must be a 400
+        // and leave state untouched. `metadata_merge` is the dangerous
+        // one: a non-object (including `null`) does not merge — the
+        // engine replaces the metadata wholesale, wiping it.
         let fx = build_fixture_with_dim("acme", 64);
         let rid = remember_one(&fx).await;
         let before = engine_of(&fx)
@@ -10818,11 +11047,19 @@ mod correct_e2e {
             .expect("get")
             .expect("row exists")
             .importance;
+        let metadata_before = engine_of(&fx)
+            .get_memory(&rid)
+            .expect("get_memory")
+            .expect("row exists")
+            .metadata;
 
         let bodies = [
             json!({"rid": rid.clone(), "reason": "r", "new_text": 5}),
             json!({"rid": rid.clone(), "reason": "r", "new_importance": "high"}),
             json!({"rid": rid.clone(), "reason": "r", "new_valence": [0.1]}),
+            json!({"rid": rid.clone(), "reason": "r", "metadata_merge": null}),
+            json!({"rid": rid.clone(), "reason": "r", "metadata_merge": "oops"}),
+            json!({"rid": rid.clone(), "reason": "r", "metadata_merge": [1, 2]}),
         ];
         for body in bodies {
             let (status, resp) = post_body(
@@ -10847,11 +11084,137 @@ mod correct_e2e {
             .expect("row exists")
             .importance;
         assert_eq!(before, after, "rejected requests must not change state");
+        let metadata_after = engine_of(&fx)
+            .get_memory(&rid)
+            .expect("get_memory")
+            .expect("row exists")
+            .metadata;
+        assert_eq!(
+            metadata_before, metadata_after,
+            "a non-object metadata_merge must not wipe the record's metadata"
+        );
     }
 
-    /// Issue #82 review, blocking item 1 (apply-time half): a correction
-    /// whose target is absent must be a recorded, NON-FATAL skip at apply
-    /// time. The pre-check cannot cover a forget that races the commit, so
+    /// An invalid `fact_key` in the patch is refused at the handler
+    /// with a 400 and NOTHING commits. Left to apply time, the
+    /// engine's rejection of the merged key surfaces as a generic
+    /// engine failure — a retryable 503 — while the entry still
+    /// commits, so every retry grows the watermark with an entry
+    /// that can never apply.
+    #[tokio::test]
+    async fn correct_with_invalid_fact_key_is_400_and_commits_nothing() {
+        use crate::commit::TenantId;
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let (db_id, _) =
+            super::resolve_engine(&fx.state, Some(&format!("Bearer {}", fx.raw_token)))
+                .expect("resolve engine");
+        let tenant = TenantId::new(db_id);
+        let watermark_before = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+
+        let bodies = [
+            json!({"rid": rid.clone(), "reason": "r", "metadata_merge": {"fact_key": "x"}}),
+            json!({"rid": rid.clone(), "reason": "r", "metadata_merge": {"fact_key": 5}}),
+            json!({"rid": rid.clone(), "reason": "r", "metadata_merge": {"fact_key": "has space"}}),
+        ];
+        for body in bodies {
+            let (status, resp) = post_body(
+                fx.state.clone(),
+                "/v1/correct",
+                Some(&fx.raw_token),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                400,
+                "an invalid fact_key is a permanent 400, not a retryable 503 (body {}: {})",
+                body,
+                String::from_utf8_lossy(&resp)
+            );
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.contains("fact_key"),
+                "the 400 names the rejected key; body: {text}"
+            );
+        }
+
+        let watermark_after = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+        assert_eq!(
+            watermark_after, watermark_before,
+            "nothing may commit for a key this node can never apply"
+        );
+    }
+
+    /// A forgotten rid is not a correction target: the pre-check must
+    /// answer 404 `memory_not_found` (and commit nothing), not the
+    /// 200 `found:false` a tombstone-blind read used to produce. The
+    /// pre-check read must also be side-effect-free — no ranking
+    /// label may be written for a correction attempt.
+    #[tokio::test]
+    async fn correct_forgotten_rid_is_404_not_200_found_false() {
+        use crate::commit::TenantId;
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let (db_id, engine) =
+            super::resolve_engine(&fx.state, Some(&format!("Bearer {}", fx.raw_token)))
+                .expect("resolve engine");
+        let tenant = TenantId::new(db_id);
+
+        engine.forget(&rid).expect("forget");
+        let watermark_before = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+
+        let body = json!({
+            "rid": rid,
+            "reason": "user_request",
+            "new_importance": 0.5,
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            404,
+            "a forgotten rid is not found, not a 200 found:false; body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(v["error"]["code"], json!("memory_not_found"));
+
+        let watermark_after = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+        assert_eq!(
+            watermark_after, watermark_before,
+            "a correction against a tombstone must not commit"
+        );
+    }
+
+    /// The apply-time half of the not-found contract: a correction
+    /// whose target is absent must be a recorded, NON-FATAL skip at
+    /// apply time. The pre-check cannot cover a forget that races the commit, so
     /// this drives the single-node commit path with a nonexistent rid: the
     /// commit must succeed, the receipt must say it was skipped, and the
     /// log entry stays durable as a permanent no-op.

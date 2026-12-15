@@ -54,6 +54,9 @@ mod jobs;
 #[path = "../src/migrations/mod.rs"]
 mod migrations;
 
+#[path = "../src/metrics.rs"]
+mod metrics;
+
 #[path = "../src/version/mod.rs"]
 mod version;
 

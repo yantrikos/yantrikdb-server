@@ -57,9 +57,10 @@ use crate::commit::{
 /// correction is a *recorded* outcome, not a silent gap: operators (and
 /// the gateway's dedup replay) can tell "applied" from "the target rid
 /// did not exist, so every replica skipped it deterministically".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutcomeStatus {
     /// The engine apply ran and succeeded (or was an idempotent replay).
+    #[default]
     Applied,
     /// The mutation was a deterministic no-op: the target rid does not
     /// exist (or was forgotten before apply). Non-fatal by contract.
@@ -68,8 +69,7 @@ pub enum OutcomeStatus {
     /// rejected the request itself (provenance / `confidence_basis`
     /// validation). Every replica reaches the same verdict from the
     /// same log prefix, so it is recorded, not fatal — the client
-    /// answer is a 400, not a retryable failure (PR #119 maintainer
-    /// decision, Dec 14 2026).
+    /// answer is a 400, not a retryable failure.
     SkippedInvalid,
     /// **In flight.** Written for mutation variants whose engine apply is
     /// NOT replay-safe (today: `UpdateMemoryPatch`, which mints a fresh
@@ -101,12 +101,6 @@ impl OutcomeStatus {
             // rows were all ordinary applies.
             _ => OutcomeStatus::Applied,
         }
-    }
-}
-
-impl Default for OutcomeStatus {
-    fn default() -> Self {
-        OutcomeStatus::Applied
     }
 }
 
@@ -723,10 +717,9 @@ mod tests {
         }
     }
 
-    /// Issue #82 review, blocking item 1: a deterministic not-found must be
-    /// a RECORDED, non-fatal outcome at apply time. It must advance the
-    /// marker (not fail-stop the worker), and the skip must be visible in
-    /// the durable outcome row.
+    /// A deterministic not-found must be a RECORDED, non-fatal outcome
+    /// at apply time: it must advance the marker (not fail-stop the
+    /// worker), and the skip must be visible in the durable outcome row.
     #[tokio::test]
     async fn deterministic_not_found_is_recorded_non_fatal_skip() {
         let committer: Arc<dyn MutationCommitter> =
@@ -761,11 +754,10 @@ mod tests {
         assert_eq!(committer.high_watermark(op.tenant_id).await.unwrap(), 1);
     }
 
-    /// PR #119 maintainer decision (Dec 14 2026): a deterministic
-    /// validation rejection gets the same recorded, non-fatal treatment
-    /// as a not-found, under its own status so the gateway can answer
-    /// the client 400 (invalid request) instead of conflating it with
-    /// a missing target.
+    /// A deterministic validation rejection gets the same recorded,
+    /// non-fatal treatment as a not-found, under its own status so the
+    /// gateway can answer the client 400 (invalid request) instead of
+    /// conflating it with a missing target.
     #[tokio::test]
     async fn deterministic_validation_rejection_is_recorded_non_fatal_skip() {
         let committer: Arc<dyn MutationCommitter> =
@@ -798,11 +790,11 @@ mod tests {
         assert_eq!(committer.high_watermark(op.tenant_id).await.unwrap(), 1);
     }
 
-    /// Issue #82 review, non-blocking: the replay window. Once the outcome
-    /// row is durable, replaying the same index must NOT re-invoke the
-    /// engine (this is the durable replacement for the in-memory `seen`
-    /// set). A residual window — crash between engine apply and the
-    /// outcome write — needs the engine-side deterministic `correct`.
+    /// The replay window: once the outcome row is durable, replaying
+    /// the same index must NOT re-invoke the engine (this is the
+    /// durable replacement for the in-memory `seen` set). A residual
+    /// window — crash between engine apply and the outcome write —
+    /// needs the engine-side deterministic `correct`.
     #[tokio::test]
     async fn replay_after_recorded_outcome_does_not_reinvoke_applier() {
         let committer: Arc<dyn MutationCommitter> =
@@ -838,10 +830,10 @@ mod tests {
         );
     }
 
-    /// Issue #82 review, non-blocking: the one window durable replay cannot
-    /// resolve — a crash after the engine apply started but before the final
-    /// outcome row landed. The sink leaves an `applying` intent row, so a
-    /// replay must fail CLOSED (operator reconciliation) instead of
+    /// The one window durable replay cannot resolve — a crash after
+    /// the engine apply started but before the final outcome row
+    /// landed. The sink leaves an `applying` intent row, so a replay
+    /// must fail CLOSED (operator reconciliation) instead of
     /// re-running a `correct` that mints a fresh revision id on every call.
     #[tokio::test]
     async fn replay_over_ambiguous_pending_outcome_refuses_instead_of_duplicating() {

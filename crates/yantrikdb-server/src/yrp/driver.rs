@@ -198,6 +198,12 @@ pub enum DriverEvent {
     Applied {
         upto: u64,
     },
+    /// Apply worker reports a fatal sink failure and has exited.
+    /// The owner exits with [`DriverExit::ApplyFailure`] so the
+    /// runtime degrades the node to quarantine posture (health
+    /// surface + write/read refusal) instead of the node silently
+    /// serving a state that has stopped advancing (issue #123).
+    ApplyFailed(String),
     /// RFC 028 Phase C: an engine mutation pulled by the backfill task
     /// for the compacted range (its log entry is gone). The owner
     /// sequences it into the apply stream in contiguous order.
@@ -463,6 +469,7 @@ impl YrpDriver {
                     self.release_acks();
                     None
                 }
+                DriverEvent::ApplyFailed(error) => Some(DriverExit::ApplyFailure(error)),
                 DriverEvent::Backfilled { index, entry } => {
                     if index > self.applied {
                         self.backfill_buffer.insert(index, entry);
@@ -828,7 +835,20 @@ pub async fn run_apply_worker(
             }
             Err(e) => {
                 tracing::error!(error = %e, index, "YRP apply sink failed — fail-stop");
-                return; // owner starves of Applied events; operator intervenes
+                // Fail-stop must be VISIBLE to the owner: without
+                // this report the worker's exit is silent (the
+                // owner's dispatch sends are ignored once this
+                // receiver drops), the owner keeps committing and
+                // publishing a healthy status, and the gateway keeps
+                // serving reads from a state that has stopped
+                // advancing — with nothing marking the node
+                // unhealthy (issue #123 part 2). The owner's exit
+                // with ApplyFailure is what degrades the node to
+                // quarantine posture in the runtime.
+                let _ = owner.send(DriverEvent::ApplyFailed(format!(
+                    "apply sink failed at index {index}: {e}"
+                )));
+                return;
             }
         }
     }
@@ -885,6 +905,85 @@ mod tests {
         }
         fn durable_applied(&self) -> u64 {
             self.0.lock().unwrap().durable_applied
+        }
+    }
+
+    /// Sink whose apply always fails — the part-2 reproduction driver.
+    struct FailingSink;
+    #[async_trait::async_trait]
+    impl ApplySink for FailingSink {
+        async fn apply(&mut self, _index: u64, _entry: &LogEntry) -> Result<(), String> {
+            Err("sink boom (test)".to_string())
+        }
+        fn durable_applied(&self) -> u64 {
+            0
+        }
+    }
+
+    /// Issue #123 part 2: when the apply sink fail-stops, the worker
+    /// must tell the owner, and the owner must exit with
+    /// `DriverExit::ApplyFailure` — the exit the runtime turns into
+    /// quarantine posture (health surface + write/read refusal).
+    /// Before this wiring the worker exited silently: the owner's
+    /// dispatch sends were ignored once the worker's receiver
+    /// dropped, the node kept a healthy status, and reads kept
+    /// serving a state that had stopped advancing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_sink_failure_exits_driver_with_apply_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = FileStore::new(tmp.path().join("yrp-1.state"));
+        let restored = store.load().expect("load");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (apply_tx, apply_rx) = mpsc::unbounded_channel();
+        let feed = apply_tx.clone();
+        let router = Arc::new(Mutex::new(BTreeMap::new()));
+        let voters: BTreeSet<NodeId> = [1].iter().map(|n| NodeId(*n)).collect();
+        let driver = YrpDriver::new(
+            DriverConfig {
+                id: NodeId(1),
+                cluster_id: super::super::types::ClusterId(0),
+                voters,
+                witnesses: BTreeSet::new(),
+                supported: u32::MAX,
+                election_ticks: (5, 10),
+                heartbeat_ticks: 2,
+                compact_after: None,
+                leader_retain: 0,
+            },
+            restored,
+            store,
+            Box::new(ChannelTransport {
+                me: NodeId(1),
+                router,
+            }),
+            apply_tx,
+            0,
+        );
+        let driver_task = tokio::spawn(driver.run(rx));
+        tokio::spawn(run_apply_worker(Box::new(FailingSink), apply_rx, tx));
+
+        // Feed an entry straight to the worker, as dispatch_ready
+        // would once the index commits.
+        feed.send((
+            1,
+            LogEntry {
+                term: super::super::types::Term(1),
+                payload: Payload::Test(1),
+                key: None,
+                activate: None,
+            },
+        ))
+        .expect("worker receiver alive");
+
+        let exit = tokio::time::timeout(Duration::from_secs(5), driver_task)
+            .await
+            .expect("driver must exit after an apply failure")
+            .expect("driver task panicked");
+        match exit {
+            DriverExit::ApplyFailure(msg) => {
+                assert!(msg.contains("sink boom"), "unexpected failure text: {msg}");
+            }
+            other => panic!("expected ApplyFailure, got {other:?}"),
         }
     }
 

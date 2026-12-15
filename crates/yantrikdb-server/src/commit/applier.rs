@@ -227,7 +227,18 @@ pub trait EngineResolver: Send + Sync {
 /// across HNSW or SQLite work.
 pub struct EngineApplier {
     resolver: Arc<dyn EngineResolver>,
+    /// `(tenant_id, log_index)` pairs whose engine apply COMPLETED.
+    /// This is the only set [`Applier::applied_high_watermark`] reads:
+    /// an index earns its entry here only on a successful apply.
     seen: Arc<Mutex<HashSet<(TenantId, u64)>>>,
+    /// `(tenant_id, log_index)` pairs with an apply currently running.
+    /// Kept separate from `seen` so an in-flight index neither advances
+    /// the watermark nor answers a concurrent duplicate with
+    /// `AlreadyApplied` — the in-flight attempt may still fail, and
+    /// acking the duplicate would acknowledge a write that never
+    /// landed. A duplicate that finds its index here gets a retryable
+    /// [`ApplyError::EngineFailure`] instead (issue #123 review).
+    in_flight: Arc<Mutex<HashSet<(TenantId, u64)>>>,
 }
 
 impl EngineApplier {
@@ -235,6 +246,7 @@ impl EngineApplier {
         Self {
             resolver,
             seen: Arc::new(Mutex::new(HashSet::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -247,54 +259,93 @@ impl Applier for EngineApplier {
         log_index: u64,
         mutation: &MemoryMutation,
     ) -> Result<(), ApplyError> {
-        // Replay detection FIRST — duplicate apply (snapshot install,
-        // log replay) must be a fast no-op before we even touch the
-        // engine. The insert also acts as an in-flight claim: a
-        // concurrent duplicate is AlreadyApplied while the first
-        // attempt runs.
+        // Replay detection FIRST — a completed duplicate (snapshot
+        // install, log replay) must be a fast no-op before we even
+        // touch the engine. An index that is merely IN FLIGHT is not
+        // a duplicate: refuse it with a retryable error and let the
+        // caller retry once the in-flight attempt settles (it lands
+        // in `seen` on success, or frees the index on failure).
+        // Answering AlreadyApplied here would acknowledge a write
+        // whose apply may still fail — the callers that treat
+        // AlreadyApplied as success would ack a write that never
+        // landed (issue #123 review).
         {
-            let mut seen = self.seen.lock();
-            if !seen.insert((tenant_id, log_index)) {
+            let mut in_flight = self.in_flight.lock();
+            if self.seen.lock().contains(&(tenant_id, log_index)) {
                 return Err(ApplyError::AlreadyApplied {
                     tenant_id,
                     log_index,
                 });
             }
+            if !in_flight.insert((tenant_id, log_index)) {
+                return Err(ApplyError::EngineFailure {
+                    message: format!(
+                        "apply of (tenant {tenant_id}, log_index {log_index}) is already \
+                         in flight; retry once the in-flight apply settles"
+                    ),
+                });
+            }
         }
 
-        // Issue #123: the seen insert above is only a claim, not a
-        // completion record. Any failure from here on — resolver,
-        // join, or the engine call itself — rolls the claim back
-        // before the error returns. The entry is durable in the log
-        // but was never applied; keeping the mark would make an
-        // in-process retry return AlreadyApplied and let
-        // `applied_high_watermark` (which reads `seen`) advance past
-        // an index whose effects are missing — a silent hole in
-        // engine state. Only a successful apply earns the mark.
+        // Issue #123: the in-flight claim above is not a completion
+        // record, and it must be settled on EVERY exit path —
+        // including cancellation of this future. The settle therefore
+        // does not live only in this async body: the success/failure
+        // transition runs inside the `spawn_blocking` closure below,
+        // which runs to completion even if this future is dropped
+        // while awaiting it (dropping a JoinHandle detaches the
+        // blocking task; it does not abort it). The steps before the
+        // closure is spawned are synchronous — no await point — so
+        // their releases cannot be skipped by cancellation either.
+        // Only a successful apply moves the index into `seen`; any
+        // failure frees it, so a retry re-attempts the engine call
+        // instead of being swallowed as AlreadyApplied, and
+        // `applied_high_watermark` never reports an index whose
+        // effects are missing.
         let engine = match self.resolver.resolve(tenant_id) {
             Ok(engine) => engine,
             Err(e) => {
-                self.seen.lock().remove(&(tenant_id, log_index));
+                self.in_flight.lock().remove(&(tenant_id, log_index));
                 return Err(e);
             }
         };
         let mutation = mutation.clone();
+        let seen = self.seen.clone();
+        let in_flight = self.in_flight.clone();
 
         // Engine API is sync (parking_lot internal). Don't hold a tokio
         // worker across SQLite + HNSW work.
         let outcome = tokio::task::spawn_blocking(move || -> Result<(), ApplyError> {
-            apply_to_engine(&engine, log_index, &mutation)
+            let result = apply_to_engine(&engine, log_index, &mutation);
+            // Settle the claim HERE, inside the blocking task: on
+            // success the index graduates to `seen`; on failure the
+            // claim is released so a retry re-attempts the engine
+            // call. Running this in the closure is what makes the
+            // rollback cancellation-proof (issue #123 review).
+            {
+                let mut in_flight = in_flight.lock();
+                in_flight.remove(&(tenant_id, log_index));
+                if result.is_ok() {
+                    seen.lock().insert((tenant_id, log_index));
+                }
+            }
+            result
         })
-        .await
-        .map_err(|e| ApplyError::EngineFailure {
-            message: format!("spawn_blocking join: {e}"),
-        })
-        .and_then(|inner| inner);
+        .await;
 
-        if outcome.is_err() {
-            self.seen.lock().remove(&(tenant_id, log_index));
+        match outcome {
+            Ok(result) => result,
+            Err(join_err) => {
+                // The closure itself failed to complete (a panic in
+                // the engine call): its settle step may not have run.
+                // Release the claim so the index is not poisoned, and
+                // surface the failure.
+                self.in_flight.lock().remove(&(tenant_id, log_index));
+                Err(ApplyError::EngineFailure {
+                    message: format!("spawn_blocking join: {join_err}"),
+                })
+            }
         }
-        outcome
     }
 
     async fn applied_high_watermark(&self, tenant_id: TenantId) -> Result<u64, ApplyError> {
@@ -717,6 +768,65 @@ mod tests {
         }
     }
 
+    /// Resolver whose FIRST `resolve` blocks until the test releases
+    /// it, so a test can hold an apply in flight (claim taken, engine
+    /// call not yet run) and observe concurrent behavior
+    /// deterministically. Later resolves pass through.
+    struct GatedResolver {
+        engine: Arc<YantrikDB>,
+        calls: std::sync::atomic::AtomicUsize,
+        entered: std::sync::atomic::AtomicBool,
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl GatedResolver {
+        fn new(engine: Arc<YantrikDB>) -> Self {
+            Self {
+                engine,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                entered: std::sync::atomic::AtomicBool::new(false),
+                gate: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            }
+        }
+
+        /// True once the first apply is parked inside `resolve`.
+        fn entered(&self) -> bool {
+            self.entered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &*self.gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+
+    impl EngineResolver for GatedResolver {
+        fn resolve(&self, _tenant_id: TenantId) -> Result<Arc<YantrikDB>, ApplyError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.entered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let (lock, cvar) = &*self.gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+            }
+            Ok(self.engine.clone())
+        }
+    }
+
+    async fn wait_until_entered(resolver: &GatedResolver) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !resolver.entered() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first apply never reached the gated resolve"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     fn real_engine(dir: &tempfile::TempDir) -> Arc<YantrikDB> {
         let path = dir.path().join("engine.db");
         Arc::new(YantrikDB::new(path.to_str().expect("utf8 path"), 2).expect("engine opens"))
@@ -795,6 +905,115 @@ mod tests {
             .await
             .expect("retry after a failed resolve must reach the engine");
         assert_eq!(applier.applied_high_watermark(tenant).await.unwrap(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_flight_duplicate_gets_retryable_error_not_already_applied() {
+        // Issue #123 review: while an apply is running, its index is
+        // a claim, not a completion. The watermark must not report
+        // it, and a concurrent duplicate must not be answered
+        // AlreadyApplied (both production callers treat that as
+        // success) — if the in-flight attempt then failed, the
+        // duplicate's caller would have acked a write that never
+        // landed. The duplicate gets a retryable EngineFailure.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolver = Arc::new(GatedResolver::new(real_engine(&dir)));
+        let applier = Arc::new(EngineApplier::new(resolver.clone()));
+        let tenant = TenantId::new(1);
+        let good = upsert_with_embedding("rid-inflight");
+
+        // Park the first apply inside resolve: claim held, no engine
+        // call yet.
+        let first = {
+            let applier = applier.clone();
+            let good = good.clone();
+            tokio::spawn(async move { applier.apply(tenant, 9, &good).await })
+        };
+        wait_until_entered(&resolver).await;
+
+        // In flight is not applied: the watermark stays at 0.
+        assert_eq!(
+            applier.applied_high_watermark(tenant).await.unwrap(),
+            0,
+            "an in-flight index must not advance the watermark"
+        );
+
+        // The concurrent duplicate is refused, retryably — never
+        // AlreadyApplied.
+        let err = applier.apply(tenant, 9, &good).await.unwrap_err();
+        match &err {
+            ApplyError::EngineFailure { message } => {
+                assert!(
+                    message.contains("in flight"),
+                    "duplicate error must name the in-flight state: {message}"
+                );
+            }
+            other => panic!("expected retryable EngineFailure, got {other:?}"),
+        }
+        assert!(
+            !err.is_idempotent_ok(),
+            "an in-flight duplicate must not be treatable as success"
+        );
+
+        // Release: the first apply lands for real.
+        resolver.release();
+        first
+            .await
+            .expect("first apply task")
+            .expect("first apply succeeds once released");
+        assert_eq!(applier.applied_high_watermark(tenant).await.unwrap(), 9);
+
+        // Only NOW is the index a duplicate.
+        let err = applier.apply(tenant, 9, &good).await.unwrap_err();
+        assert!(matches!(err, ApplyError::AlreadyApplied { .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_apply_future_still_releases_failed_claim() {
+        // Issue #123 review: if the apply future is dropped while it
+        // awaits spawn_blocking (e.g. the single-node submit is
+        // dropped on a client disconnect), the rollback that used to
+        // live in the async body never ran, and a failed engine call
+        // left the index poisoned. The settle now runs inside the
+        // blocking closure, which runs to completion detached — so
+        // after a dropped future, a retry must reach the engine.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolver = Arc::new(GatedResolver::new(real_engine(&dir)));
+        let applier = Arc::new(EngineApplier::new(resolver.clone()));
+        let tenant = TenantId::new(1);
+
+        // The doomed attempt: an apply whose engine call WILL fail
+        // (no materialized embedding), parked in resolve first so the
+        // abort lands while the future is live.
+        let bad = upsert_memory("rid-cancel");
+        let doomed = {
+            let applier = applier.clone();
+            tokio::spawn(async move { applier.apply(tenant, 4, &bad).await })
+        };
+        wait_until_entered(&resolver).await;
+        doomed.abort();
+        resolver.release();
+
+        // The detached blocking task settles the failed claim. Poll a
+        // retry: it may briefly see the in-flight refusal, but it
+        // must eventually apply for real — never AlreadyApplied and
+        // never stuck.
+        let good = upsert_with_embedding("rid-cancel");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match applier.apply(tenant, 4, &good).await {
+                Ok(()) => break,
+                Err(ApplyError::EngineFailure { ref message }) if message.contains("in flight") => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "claim was never released after the apply future was dropped"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("unexpected error while retrying a dropped apply: {e:?}"),
+            }
+        }
+        assert_eq!(applier.applied_high_watermark(tenant).await.unwrap(), 4);
     }
 
     // Compile-time pin: the OpId import keeps mutation.rs and the

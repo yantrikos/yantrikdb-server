@@ -249,7 +249,9 @@ impl Applier for EngineApplier {
     ) -> Result<(), ApplyError> {
         // Replay detection FIRST — duplicate apply (snapshot install,
         // log replay) must be a fast no-op before we even touch the
-        // engine.
+        // engine. The insert also acts as an in-flight claim: a
+        // concurrent duplicate is AlreadyApplied while the first
+        // attempt runs.
         {
             let mut seen = self.seen.lock();
             if !seen.insert((tenant_id, log_index)) {
@@ -260,20 +262,39 @@ impl Applier for EngineApplier {
             }
         }
 
-        let engine = self.resolver.resolve(tenant_id)?;
+        // Issue #123: the seen insert above is only a claim, not a
+        // completion record. Any failure from here on — resolver,
+        // join, or the engine call itself — rolls the claim back
+        // before the error returns. The entry is durable in the log
+        // but was never applied; keeping the mark would make an
+        // in-process retry return AlreadyApplied and let
+        // `applied_high_watermark` (which reads `seen`) advance past
+        // an index whose effects are missing — a silent hole in
+        // engine state. Only a successful apply earns the mark.
+        let engine = match self.resolver.resolve(tenant_id) {
+            Ok(engine) => engine,
+            Err(e) => {
+                self.seen.lock().remove(&(tenant_id, log_index));
+                return Err(e);
+            }
+        };
         let mutation = mutation.clone();
 
         // Engine API is sync (parking_lot internal). Don't hold a tokio
         // worker across SQLite + HNSW work.
-        let result = tokio::task::spawn_blocking(move || -> Result<(), ApplyError> {
+        let outcome = tokio::task::spawn_blocking(move || -> Result<(), ApplyError> {
             apply_to_engine(&engine, log_index, &mutation)
         })
         .await
         .map_err(|e| ApplyError::EngineFailure {
             message: format!("spawn_blocking join: {e}"),
-        })?;
+        })
+        .and_then(|inner| inner);
 
-        result
+        if outcome.is_err() {
+            self.seen.lock().remove(&(tenant_id, log_index));
+        }
+        outcome
     }
 
     async fn applied_high_watermark(&self, tenant_id: TenantId) -> Result<u64, ApplyError> {
@@ -665,6 +686,115 @@ mod tests {
             message: "x".into()
         }
         .is_idempotent_ok());
+    }
+
+    /// Resolver that always hands back the same real engine.
+    struct StaticResolver {
+        engine: Arc<YantrikDB>,
+    }
+
+    impl EngineResolver for StaticResolver {
+        fn resolve(&self, _tenant_id: TenantId) -> Result<Arc<YantrikDB>, ApplyError> {
+            Ok(self.engine.clone())
+        }
+    }
+
+    /// Resolver whose first `resolve` fails (engine pool momentarily
+    /// unavailable) and succeeds afterwards.
+    struct FailOnceResolver {
+        engine: Arc<YantrikDB>,
+        failed: std::sync::atomic::AtomicBool,
+    }
+
+    impl EngineResolver for FailOnceResolver {
+        fn resolve(&self, _tenant_id: TenantId) -> Result<Arc<YantrikDB>, ApplyError> {
+            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(ApplyError::EngineFailure {
+                    message: "resolver unavailable (test)".into(),
+                });
+            }
+            Ok(self.engine.clone())
+        }
+    }
+
+    fn real_engine(dir: &tempfile::TempDir) -> Arc<YantrikDB> {
+        let path = dir.path().join("engine.db");
+        Arc::new(YantrikDB::new(path.to_str().expect("utf8 path"), 2).expect("engine opens"))
+    }
+
+    fn upsert_with_embedding(rid: &str) -> MemoryMutation {
+        let mut m = upsert_memory(rid);
+        if let MemoryMutation::UpsertMemory { embedding, .. } = &mut m {
+            *embedding = Some(vec![0.1, 0.2]);
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn failed_engine_apply_is_not_seen_and_retry_applies() {
+        // Issue #123 regression: an apply whose engine call fails must
+        // NOT mark the index seen. Before the fix, the seen insert ran
+        // first, so the retry below returned AlreadyApplied and the
+        // watermark advanced past an index that was never applied.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let applier = EngineApplier::new(Arc::new(StaticResolver {
+            engine: real_engine(&dir),
+        }));
+        let tenant = TenantId::new(1);
+
+        // (a) The engine call fails: an UpsertMemory without a
+        // materialized embedding is an EngineFailure inside the apply
+        // path (PR 6.2 contract violation), after resolution succeeds.
+        let bad = upsert_memory("rid-123");
+        let err = applier.apply(tenant, 5, &bad).await.unwrap_err();
+        assert!(
+            matches!(err, ApplyError::EngineFailure { .. }),
+            "expected EngineFailure, got {err:?}"
+        );
+
+        // (c) The watermark must not advance past the unapplied index.
+        assert_eq!(
+            applier.applied_high_watermark(tenant).await.unwrap(),
+            0,
+            "failed apply must not move the watermark"
+        );
+
+        // (b) A retry of the same index applies for real — it must not
+        // be swallowed as AlreadyApplied.
+        let good = upsert_with_embedding("rid-123");
+        applier
+            .apply(tenant, 5, &good)
+            .await
+            .expect("retry of a failed apply must reach the engine");
+        assert_eq!(applier.applied_high_watermark(tenant).await.unwrap(), 5);
+
+        // Only now is the index a duplicate.
+        let err = applier.apply(tenant, 5, &good).await.unwrap_err();
+        assert!(matches!(err, ApplyError::AlreadyApplied { .. }));
+    }
+
+    #[tokio::test]
+    async fn failed_resolve_is_not_seen_and_retry_applies() {
+        // Issue #123, resolver leg: a resolve failure happens after
+        // the seen insert in the old shape, so it poisoned the index
+        // the same way. The rollback covers it too.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let applier = EngineApplier::new(Arc::new(FailOnceResolver {
+            engine: real_engine(&dir),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }));
+        let tenant = TenantId::new(1);
+        let good = upsert_with_embedding("rid-123-resolve");
+
+        let err = applier.apply(tenant, 3, &good).await.unwrap_err();
+        assert!(matches!(err, ApplyError::EngineFailure { .. }));
+        assert_eq!(applier.applied_high_watermark(tenant).await.unwrap(), 0);
+
+        applier
+            .apply(tenant, 3, &good)
+            .await
+            .expect("retry after a failed resolve must reach the engine");
+        assert_eq!(applier.applied_high_watermark(tenant).await.unwrap(), 3);
     }
 
     // Compile-time pin: the OpId import keeps mutation.rs and the

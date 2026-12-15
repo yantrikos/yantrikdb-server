@@ -1207,6 +1207,12 @@ impl MutationCommitter for YrpCommitter {
                 applied_at: Some(applied_at),
                 skipped_not_found: outcome.status
                     == super::engine_sink::OutcomeStatus::SkippedNotFound,
+                skipped_invalid: outcome.status
+                    == super::engine_sink::OutcomeStatus::SkippedInvalid,
+                // The durable outcome record does not persist the
+                // engine's message; a deduped retry rebuilds the
+                // receipt without it.
+                skipped_invalid_message: None,
             });
         }
         Err(CommitError::StorageFailure {

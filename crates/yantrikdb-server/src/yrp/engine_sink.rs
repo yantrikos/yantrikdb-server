@@ -64,6 +64,13 @@ pub enum OutcomeStatus {
     /// The mutation was a deterministic no-op: the target rid does not
     /// exist (or was forgotten before apply). Non-fatal by contract.
     SkippedNotFound,
+    /// The mutation was a deterministic no-op because the engine
+    /// rejected the request itself (provenance / `confidence_basis`
+    /// validation). Every replica reaches the same verdict from the
+    /// same log prefix, so it is recorded, not fatal — the client
+    /// answer is a 400, not a retryable failure (PR #119 maintainer
+    /// decision, Dec 14 2026).
+    SkippedInvalid,
     /// **In flight.** Written for mutation variants whose engine apply is
     /// NOT replay-safe (today: `UpdateMemoryPatch`, which mints a fresh
     /// revision id/timestamp per call), and only cleared once the final
@@ -80,6 +87,7 @@ impl OutcomeStatus {
         match self {
             OutcomeStatus::Applied => "applied",
             OutcomeStatus::SkippedNotFound => "skipped_not_found",
+            OutcomeStatus::SkippedInvalid => "skipped_invalid",
             OutcomeStatus::Applying => "applying",
         }
     }
@@ -87,6 +95,7 @@ impl OutcomeStatus {
     fn from_db(s: &str) -> Self {
         match s {
             "skipped_not_found" => OutcomeStatus::SkippedNotFound,
+            "skipped_invalid" => OutcomeStatus::SkippedInvalid,
             "applying" => OutcomeStatus::Applying,
             // Unknown/legacy values read back as Applied — the pre-status
             // rows were all ordinary applies.
@@ -528,6 +537,18 @@ impl ApplySink for EngineApplySink {
                 );
                 status = OutcomeStatus::SkippedNotFound;
             }
+            // Deterministic validation rejection (provenance /
+            // confidence_basis): the same recorded, non-fatal posture.
+            // The verdict depends only on the request and the target
+            // record, so every replica records the identical skip.
+            Err(ApplyError::SkippedInvalid { message }) => {
+                tracing::warn!(
+                    index,
+                    %message,
+                    "YRP apply: correction skipped (deterministic validation rejection); recorded non-fatal"
+                );
+                status = OutcomeStatus::SkippedInvalid;
+            }
             // Grammar variants without an apply path yet: non-fatal, same
             // posture as the openraft state machine (the commit-log row is
             // the durable truth; the engine wiring lands with its RFC).
@@ -737,6 +758,43 @@ mod tests {
         assert_eq!(out.status, OutcomeStatus::SkippedNotFound);
         assert_eq!(applier.calls(), 1, "engine apply was attempted once");
         // The log row is still durable: the entry is a recorded no-op.
+        assert_eq!(committer.high_watermark(op.tenant_id).await.unwrap(), 1);
+    }
+
+    /// PR #119 maintainer decision (Dec 14 2026): a deterministic
+    /// validation rejection gets the same recorded, non-fatal treatment
+    /// as a not-found, under its own status so the gateway can answer
+    /// the client 400 (invalid request) instead of conflating it with
+    /// a missing target.
+    #[tokio::test]
+    async fn deterministic_validation_rejection_is_recorded_non_fatal_skip() {
+        let committer: Arc<dyn MutationCommitter> =
+            Arc::new(LocalSqliteCommitter::open_in_memory().unwrap());
+        let applier = Arc::new(FixedApplier::new(Err(ApplyError::SkippedInvalid {
+            message: "correct(rid-1): provenance inconsistent at confidence_basis: unknown confidence_basis 'bogus'".into(),
+        })));
+        let applier_dyn: Arc<dyn Applier> = applier.clone();
+        let outcomes = Arc::new(OutcomeStore::open_in_memory().unwrap());
+        let mut sink = EngineApplySink::new(committer.clone(), applier_dyn, outcomes.clone());
+
+        let op = sample_op(Some("k-invalid"));
+        let key = Some(crate::yrp::op::claim_key_for_idempotency(
+            op.tenant_id,
+            "k-invalid",
+        ));
+        let entry = op_entry(4, key, &op);
+
+        sink.apply(9, &entry)
+            .await
+            .expect("a deterministic validation rejection must not fail-stop apply");
+        assert_eq!(sink.durable_applied(), 9, "marker advanced past the skip");
+        let out = outcomes
+            .lookup_by_index(9)
+            .unwrap()
+            .expect("skip is a recorded outcome, not a gap");
+        assert_eq!(out.status, OutcomeStatus::SkippedInvalid);
+        assert_eq!(out.status.as_str(), "skipped_invalid");
+        assert_eq!(applier.calls(), 1, "engine apply was attempted once");
         assert_eq!(committer.high_watermark(op.tenant_id).await.unwrap(), 1);
     }
 

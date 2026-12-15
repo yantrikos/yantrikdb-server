@@ -81,6 +81,24 @@ pub enum ApplyError {
     #[error("apply skipped (target not found): {message}")]
     SkippedNotFound { message: String },
 
+    /// The mutation is well-formed and its target exists, but the
+    /// engine rejected it with a **deterministic validation** error
+    /// (`YantrikDbError::ProvenanceInconsistent`: a provenance or
+    /// `confidence_basis` contradiction in the request itself).
+    ///
+    /// Like [`ApplyError::SkippedNotFound`] this is deterministic, not
+    /// divergent: the verdict depends only on the request and the
+    /// target record, so every replica applying the same log prefix
+    /// reaches it identically. Callers MUST treat it as a recorded,
+    /// non-fatal skip — never fail-stop the apply worker for it. The
+    /// client-facing difference from a not-found skip is the status:
+    /// the request itself was invalid, so the handler answers 400
+    /// with the engine's message (maintainer decision on PR #119,
+    /// Dec 14 2026: extend the SkippedNotFound mechanism to the
+    /// engine's deterministic validation rejections).
+    #[error("apply skipped (deterministic validation rejection): {message}")]
+    SkippedInvalid { message: String },
+
     /// The mutation is well-formed but engine-side execution failed.
     /// In production this is a hard error: the log entry is durable
     /// but the state machine couldn't apply it. Treat as divergence
@@ -96,6 +114,7 @@ impl ApplyError {
             ApplyError::NotYetWired { .. } => "not_yet_wired",
             ApplyError::AlreadyApplied { .. } => "already_applied",
             ApplyError::SkippedNotFound { .. } => "skipped_not_found",
+            ApplyError::SkippedInvalid { .. } => "skipped_invalid",
             ApplyError::EngineFailure { .. } => "engine_failure",
         }
     }
@@ -111,7 +130,10 @@ impl ApplyError {
     /// committed entry is a permanent no-op. Callers advance past it —
     /// it is NOT divergence and must never fail-stop the apply worker.
     pub fn is_non_fatal_skip(&self) -> bool {
-        matches!(self, ApplyError::SkippedNotFound { .. })
+        matches!(
+            self,
+            ApplyError::SkippedNotFound { .. } | ApplyError::SkippedInvalid { .. }
+        )
     }
 }
 
@@ -534,6 +556,20 @@ fn apply_to_engine(
                         message: format!("correct({rid}): {detail}"),
                     })
                 }
+                // Deterministic validation rejection: the engine's
+                // provenance gate refused the merged record (an unknown
+                // `confidence_basis`, or an inference-sourced record
+                // claiming an authoritative kind). The verdict depends
+                // only on the request and the target record, so every
+                // replica reaches it identically — a recorded, non-fatal
+                // skip, NOT divergence. The handler turns it into a 400
+                // with the engine's message (PR #119 maintainer
+                // decision, Dec 14 2026).
+                Err(e @ yantrikdb::YantrikDbError::ProvenanceInconsistent { .. }) => {
+                    Err(ApplyError::SkippedInvalid {
+                        message: format!("correct({rid}): {e}"),
+                    })
+                }
                 Err(e) => Err(ApplyError::EngineFailure {
                     message: format!("correct({rid}): {e}"),
                 }),
@@ -730,6 +766,13 @@ mod tests {
             .metric_label(),
             "skipped_not_found"
         );
+        assert_eq!(
+            ApplyError::SkippedInvalid {
+                message: "x".into()
+            }
+            .metric_label(),
+            "skipped_invalid"
+        );
     }
 
     #[test]
@@ -761,6 +804,16 @@ mod tests {
             message: "x".into()
         }
         .is_non_fatal_skip());
+        // A deterministic validation rejection is the same class:
+        // non-fatal skip, but NOT "idempotent ok".
+        assert!(ApplyError::SkippedInvalid {
+            message: "x".into()
+        }
+        .is_non_fatal_skip());
+        assert!(!ApplyError::SkippedInvalid {
+            message: "x".into()
+        }
+        .is_idempotent_ok());
         assert!(!ApplyError::EngineFailure {
             message: "x".into()
         }

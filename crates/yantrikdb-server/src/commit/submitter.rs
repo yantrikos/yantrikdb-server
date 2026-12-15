@@ -94,7 +94,9 @@ pub trait Submitter: Send + Sync {
 /// during startup or snapshot-install is normal. A deterministic
 /// not-found (`SkippedNotFound`) is also success at the commit layer:
 /// the entry is durable and permanently inapplicable, so it is recorded
-/// on the receipt instead of becoming a retryable 503.
+/// on the receipt instead of becoming a retryable 503. A deterministic
+/// validation rejection (`SkippedInvalid`) rides the same posture, with
+/// the engine's message on the receipt so the handler can answer 400.
 pub struct LocalSqliteSubmitter {
     committer: Arc<LocalSqliteCommitter>,
     applier: Arc<dyn Applier>,
@@ -147,6 +149,17 @@ impl Submitter for LocalSqliteSubmitter {
                 // and never a fault. Advance past it, and tell the caller
                 // so a client-visible response can distinguish it from a
                 // real apply.
+                Err(ApplyError::SkippedInvalid { message }) => {
+                    // Deterministic validation rejection (the engine's
+                    // provenance gate refused the request itself): same
+                    // recorded, non-fatal posture as not-found, but the
+                    // receipt must carry it separately — the correction
+                    // did not happen because the REQUEST was invalid, so
+                    // the handler answers 400 with the engine's message,
+                    // not a success-shaped 200.
+                    receipt.skipped_invalid = true;
+                    receipt.skipped_invalid_message = Some(message);
+                }
                 Err(e) if e.is_non_fatal_skip() => {
                     receipt.skipped_not_found = true;
                 }

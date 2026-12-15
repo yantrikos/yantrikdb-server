@@ -6807,6 +6807,17 @@ async fn trigger_prune(
 // `certainty` exists in the mutation grammar but the engine has no
 // certainty path in `correct` yet, so the handler rejects it with a 400
 // instead of letting it be dropped downstream.
+//
+// Cluster posture (PR #119 maintainer decision, Dec 14 2026): correct
+// ships single-node only. In cluster mode (YRP or Raft) this returns
+// 501 until the engine gains a deterministic correction command
+// (caller-supplied revision id, timestamp and expected predecessor;
+// planned for engine 0.30). A `new_text` correction on a node with no
+// embedder is refused here with a 400 before anything commits, and a
+// deterministic engine validation rejection at apply time
+// (provenance / `confidence_basis`) is recorded in the log as
+// `skipped_invalid` and answered with a 400 carrying the engine's
+// message.
 async fn correct_memory(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -6815,6 +6826,25 @@ async fn correct_memory(
     use crate::api::errors::{api_error, ApiErrorCode};
 
     let _timer = crate::metrics::HandlerTimer::new("correct");
+    // Single-node only (PR #119 maintainer decision, Dec 14 2026): the
+    // replicated apply path cannot yet carry a correction
+    // deterministically (UpdateMemoryPatch mints a fresh revision per
+    // apply), so in cluster mode correct refuses loudly with a 501
+    // instead of committing an entry replicas would apply divergently.
+    // The deterministic engine command (engine 0.30) is what unlocks
+    // the cluster path. This check runs BEFORE the writability gate:
+    // on a leaderless cluster the generic gate answers 503, but the
+    // maintainer's spec for this endpoint is a 501 in any cluster mode.
+    if cluster_state_view(&state).is_some() {
+        return Err(app_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "/v1/correct is not available in cluster mode yet: the \
+             replicated apply path cannot carry a deterministic \
+             correction until the engine's deterministic correct \
+             command lands (planned for engine 0.30). Run single-node \
+             to use /v1/correct.",
+        ));
+    }
     check_writable(&state)?;
     let (db_id, engine) = resolve_engine(
         &state,
@@ -6879,6 +6909,21 @@ async fn correct_memory(
              'metadata_merge', 'new_importance', 'new_valence'",
         ));
     }
+    // No-embedder refusal (PR #119 maintainer decision, Dec 14 2026):
+    // a text correction needs the node's embedder to re-embed the new
+    // text. Whether an embedder is present is node configuration, not
+    // record state, so the refusal happens HERE, before commit —
+    // nothing is written to the log for a request this node cannot
+    // serve.
+    if text.is_some() && state.pool.embedder().is_none() {
+        return Err(app_error(
+            StatusCode::BAD_REQUEST,
+            "'new_text' corrections require an embedder on this node; \
+             none is configured, so nothing was committed. Correct \
+             metadata, importance or valence instead, or configure an \
+             embedder.",
+        ));
+    }
 
     // Existence pre-check (issue #82 review, blocking item 1's edge
     // half): an unknown rid must be a clean 404 here, not a committed
@@ -6937,6 +6982,23 @@ async fn correct_memory(
         )
         .await
         .map_err(commit_error_to_app_error)?;
+
+    // Deterministic validation rejection (PR #119 maintainer decision,
+    // Dec 14 2026): the entry is durable in the log and recorded as
+    // `skipped_invalid`, but the correction did NOT take effect because
+    // the request itself was invalid (provenance / confidence_basis).
+    // That is a permanent, caller-visible 400 with the engine's own
+    // message — not a success-shaped 200 and not a retryable 503.
+    if receipt.skipped_invalid {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidRequest,
+            receipt
+                .skipped_invalid_message
+                .clone()
+                .unwrap_or_else(|| "correction rejected by engine validation".to_string()),
+        ));
+    }
 
     Ok(Json(json!({
         "rid": rid,
@@ -10351,7 +10413,9 @@ mod studio_embed_tests {
 
 #[cfg(test)]
 mod correct_e2e {
-    use super::e2e_test_support::{build_fixture_with_dim, post_body, E2eFixture};
+    use super::e2e_test_support::{
+        build_fixture, build_fixture_with_cluster, build_fixture_with_dim, post_body, E2eFixture,
+    };
     use serde_json::{json, Value};
     use std::sync::Arc;
 
@@ -10450,6 +10514,208 @@ mod correct_e2e {
             )
             .expect("revision count");
         assert_eq!(revisions, 1, "correct appends exactly one revision row");
+    }
+
+    /// PR #119 maintainer decision (Dec 14 2026), validation probe 1:
+    /// a correction whose merged metadata carries an unknown
+    /// `confidence_basis` is a deterministic engine validation
+    /// rejection. It must be a 400 with the engine's message (not a
+    /// 200, not a retryable 503), the log entry stays durable as a
+    /// recorded `skipped_invalid` no-op, and no revision is appended.
+    #[tokio::test]
+    async fn correct_with_bad_confidence_basis_is_400_and_recorded_skip() {
+        use crate::commit::TenantId;
+        let fx = build_fixture_with_dim("acme", 64);
+        let rid = remember_one(&fx).await;
+        let (db_id, _) =
+            super::resolve_engine(&fx.state, Some(&format!("Bearer {}", fx.raw_token)))
+                .expect("resolve engine");
+        let tenant = TenantId::new(db_id);
+        let watermark_before = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+
+        let body = json!({
+            "rid": rid,
+            "reason": "user_request",
+            "metadata_merge": { "confidence_basis": "bogus" },
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            400,
+            "a deterministic validation rejection is a 400, body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.contains("confidence_basis"),
+            "the 400 carries the engine's message; body: {text}"
+        );
+
+        // The entry committed (durable log) but applied nothing.
+        let watermark_after = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+        assert_eq!(
+            watermark_after,
+            watermark_before + 1,
+            "the rejected correction is still a durable log entry"
+        );
+        let engine = engine_of(&fx);
+        let revisions: i64 = engine
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM record_revisions WHERE rid = ?1",
+                rusqlite::params![rid],
+                |row| row.get(0),
+            )
+            .expect("revision count");
+        assert_eq!(revisions, 0, "a skipped correction appends no revision");
+    }
+
+    /// PR #119 maintainer decision (Dec 14 2026), validation probe 2:
+    /// an inference-sourced record cannot be corrected into claiming
+    /// kind=fact without a confirmation/verification basis. Same 400
+    /// posture as probe 1.
+    #[tokio::test]
+    async fn correct_inference_record_to_fact_is_400() {
+        let fx = build_fixture_with_dim("acme", 64);
+        // Remember a record whose declared source is inference.
+        let body = json!({
+            "text": "the meeting is probably on tuesday",
+            "embedding": emb64(0.3),
+            "source": "inference",
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/remember",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            200,
+            "remember body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        let rid = v["rid"].as_str().expect("rid").to_string();
+
+        let body = json!({
+            "rid": rid,
+            "reason": "user_request",
+            "metadata_merge": { "kind": "fact" },
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            400,
+            "inference claiming fact is a deterministic rejection; body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+
+    /// PR #119 maintainer decision (Dec 14 2026): a `new_text`
+    /// correction on a node with no embedder is refused at the handler
+    /// with a 400 and NOTHING commits — embedder presence is node
+    /// configuration, so the refusal must not reach the log.
+    #[tokio::test]
+    async fn correct_new_text_without_embedder_is_400_and_commits_nothing() {
+        use crate::commit::TenantId;
+        // Dim-64 fixture so the seed remember (explicit 64-dim
+        // embedding) lands; the pool still has no embedder attached,
+        // which is the precondition asserted next.
+        let fx = build_fixture_with_dim("acme", 64);
+        assert!(
+            fx.state.pool.embedder().is_none(),
+            "fixture precondition: this node has no embedder"
+        );
+        let rid = remember_one(&fx).await;
+        let (db_id, _) =
+            super::resolve_engine(&fx.state, Some(&format!("Bearer {}", fx.raw_token)))
+                .expect("resolve engine");
+        let tenant = TenantId::new(db_id);
+        let watermark_before = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+
+        let body = json!({
+            "rid": rid,
+            "reason": "user_request",
+            "new_text": "the meeting is on wednesday",
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            400,
+            "no-embedder new_text is refused at the handler; body: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        let watermark_after = fx
+            .state
+            .commit_log
+            .high_watermark(tenant)
+            .await
+            .expect("watermark");
+        assert_eq!(
+            watermark_after, watermark_before,
+            "nothing may commit for a request this node cannot serve"
+        );
+    }
+
+    /// PR #119 maintainer decision (Dec 14 2026): /v1/correct ships
+    /// single-node only. In cluster mode it returns 501 until the
+    /// engine's deterministic correct command lands (engine 0.30).
+    #[tokio::test]
+    async fn correct_in_cluster_mode_is_501() {
+        let fx = build_fixture_with_cluster("acme", crate::config::NodeRole::Voter, "test-master");
+        let body = json!({
+            "rid": "any-rid",
+            "reason": "user_request",
+            "new_importance": 0.5,
+        });
+        let (status, resp) = post_body(
+            fx.state.clone(),
+            "/v1/correct",
+            Some(&fx.raw_token),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            501,
+            "cluster mode refuses correct until the deterministic engine command; body: {}",
+            String::from_utf8_lossy(&resp)
+        );
     }
 
     #[tokio::test]

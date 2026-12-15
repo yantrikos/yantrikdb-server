@@ -322,6 +322,39 @@ impl YrpHandle {
         self.wait_outcome(index).await
     }
 
+    /// Test-only: propose a `Payload::Test` entry through the owner
+    /// funnel. The production sink ([`EngineApplySink`]) rejects Test
+    /// payloads by contract, so once this entry commits, the apply
+    /// worker fail-stops and the driver exits with
+    /// `DriverExit::ApplyFailure` — the chaos suite uses this to drive
+    /// a node into quarantine through the real propose → commit →
+    /// apply path. The propose itself never acks in that scenario
+    /// (the worker dies before the apply marker), so callers should
+    /// expect an `Unavailable` (dropped reply) and assert on the
+    /// node's posture instead.
+    #[cfg(test)]
+    pub async fn propose_test_payload(&self, n: u64) -> Result<ProposeOutcome, YrpProposeError> {
+        if let Some(reasons) = self.quarantine_reasons() {
+            return Err(YrpProposeError::Unavailable(format!(
+                "node quarantined: {reasons:?}"
+            )));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.owner_tx
+            .send(DriverEvent::Propose {
+                // Test-only claim-key range, far from the op/control
+                // key derivations.
+                key: 0x7e57_5eed_0000_0000 | (n & 0xffff_ffff),
+                payload: Payload::Test(n),
+                reply: tx,
+            })
+            .map_err(|_| YrpProposeError::Unavailable("YRP driver not running".into()))?;
+        tokio::time::timeout(PROPOSE_TIMEOUT, rx)
+            .await
+            .map_err(|_| YrpProposeError::Timeout)?
+            .map_err(|_| YrpProposeError::Unavailable("YRP driver dropped reply".into()))
+    }
+
     /// Propose a control-plane op (RFC 029) and wait until it is durably
     /// applied on this node. Returns the applied YRP index. Maps
     /// `NotLeader`/`Timeout` exactly like [`propose_and_wait`]; control ops

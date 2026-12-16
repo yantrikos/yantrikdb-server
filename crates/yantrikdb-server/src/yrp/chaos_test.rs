@@ -384,3 +384,127 @@ async fn straggler_beyond_gc_catches_up_and_compacted_claims_survive() {
     )
     .await;
 }
+
+/// Issue #123 part 2, end to end: a committed entry that fails in the
+/// PRODUCTION sink must degrade the node to quarantine posture through
+/// the runtime's driver-exit mapping (`spawn_driver` in runtime.rs).
+/// The driver-level test stops at `DriverExit::ApplyFailure`; this one
+/// proves the mapping the issue actually asked for — health says
+/// quarantined, the cluster view drops, reads stop. The poison entry
+/// is a `Payload::Test` proposed through the owner funnel:
+/// `EngineApplySink` rejects Test payloads by contract.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_sink_fail_stop_quarantines_node_end_to_end() {
+    let _serial = serial_guard().await;
+    let (nodes, _tmps) = spawn_cluster(1, ClusterSpec::default()).await;
+    let node = &nodes[0];
+    let all: Vec<&TestNode> = nodes.iter().collect();
+    wait_leader(&all).await;
+
+    // Baseline: the node leads and health says so.
+    let client = reqwest::Client::new();
+    let health: serde_json::Value = client
+        .get(format!("{}/v1/health", node.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], json!("ok"), "baseline health: {health}");
+    assert_eq!(health["cluster"]["healthy"], json!(true));
+    assert_eq!(health["cluster"]["accepts_writes"], json!(true));
+
+    // Propose the poison entry through the owner funnel. Its ack
+    // never lands (the apply worker fail-stops before the marker), so
+    // this returns a dropped-reply Unavailable — the assertions below
+    // are on the node's posture, not on this call's result.
+    let _ = node.handle.propose_test_payload(7).await;
+
+    // The runtime maps the driver exit onto the handle's quarantine.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let reasons = loop {
+        if let Some(r) = node.handle.quarantine_reasons() {
+            break r;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node never quarantined after the sink fail-stop"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("Test payload 7 reached production sink")),
+        "quarantine reasons must name the sink error: {reasons:?}"
+    );
+
+    // /v1/health: quarantined, sink error in the reasons, cluster
+    // view down.
+    let health: serde_json::Value = client
+        .get(format!("{}/v1/health", node.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        health["status"],
+        json!("quarantined"),
+        "quarantined health: {health}"
+    );
+    let reported = health["yrp_quarantine_reasons"]
+        .as_array()
+        .expect("yrp_quarantine_reasons must be an array");
+    assert!(
+        reported.iter().any(|r| {
+            r.as_str()
+                .unwrap_or("")
+                .contains("Test payload 7 reached production sink")
+        }),
+        "health must carry the sink error: {health}"
+    );
+    assert_eq!(health["cluster"]["healthy"], json!(false));
+    assert_eq!(health["cluster"]["accepts_writes"], json!(false));
+    assert_eq!(health["cluster"]["role"], json!("quarantined"));
+
+    // Authenticated data-plane requests are refused at auth (503): a
+    // quarantined node may not honor data-plane tokens — it may not
+    // have applied a committed revoke (control_auth_stale).
+    let (st, _resp) = post_json(
+        node,
+        "/v1/recall",
+        &json!({
+            "query": "anything",
+            "query_embedding": embedding(0.5),
+            "top_k": 1,
+        }),
+    )
+    .await;
+    assert_eq!(
+        st,
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "a quarantined node must refuse data-plane auth with 503"
+    );
+
+    // The propose funnel refuses with Unavailable.
+    let op = crate::yrp::op::YrpOp {
+        tenant_id: crate::commit::TenantId::new(1),
+        op_id: crate::commit::OpId::new_random(),
+        mutation: crate::commit::MemoryMutation::TombstoneMemory {
+            rid: "rid-after-quarantine".into(),
+            reason: None,
+            requested_at_unix_micros: 0,
+            namespace: String::new(),
+        },
+        idempotency_key: None,
+    };
+    let key = crate::yrp::op::claim_key_for_op(op.tenant_id, &op.op_id);
+    let err = node.handle.propose_and_wait(key, &op).await.unwrap_err();
+    assert!(
+        matches!(err, crate::yrp::runtime::YrpProposeError::Unavailable(_)),
+        "propose on a quarantined node must be Unavailable, got {err:?}"
+    );
+}

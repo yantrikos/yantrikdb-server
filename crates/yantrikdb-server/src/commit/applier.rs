@@ -67,6 +67,37 @@ pub enum ApplyError {
     #[error("(tenant {tenant_id}, log_index {log_index}) already applied")]
     AlreadyApplied { tenant_id: TenantId, log_index: u64 },
 
+    /// The mutation is well-formed but names a memory that does not
+    /// exist (or was forgotten before the correction applied).
+    ///
+    /// Unlike [`ApplyError::EngineFailure`] this is **deterministic**,
+    /// not divergent: every replica that applied the same log prefix
+    /// sees the same absence, so they all skip it identically. Callers
+    /// MUST treat it as a recorded, non-fatal no-op — the committed log
+    /// entry stays durable, but it must never fail-stop the apply
+    /// worker. (Mapping this to `EngineFailure` would let a single
+    /// mistyped rid halt apply on the whole cluster, and would hand
+    /// single-node clients a retryable 503 for a permanent condition.)
+    #[error("apply skipped (target not found): {message}")]
+    SkippedNotFound { message: String },
+
+    /// The mutation is well-formed and its target exists, but the
+    /// engine rejected it with a **deterministic validation** error
+    /// (`YantrikDbError::ProvenanceInconsistent`: a provenance or
+    /// `confidence_basis` contradiction in the request itself).
+    ///
+    /// Like [`ApplyError::SkippedNotFound`] this is deterministic, not
+    /// divergent: the verdict depends only on the request and the
+    /// target record, so every replica applying the same log prefix
+    /// reaches it identically. Callers MUST treat it as a recorded,
+    /// non-fatal skip — never fail-stop the apply worker for it. The
+    /// client-facing difference from a not-found skip is the status:
+    /// the request itself was invalid, so the handler answers 400
+    /// with the engine's message. (The SkippedNotFound mechanism,
+    /// extended to the engine's deterministic validation rejections.)
+    #[error("apply skipped (deterministic validation rejection): {message}")]
+    SkippedInvalid { message: String },
+
     /// The mutation is well-formed but engine-side execution failed.
     /// In production this is a hard error: the log entry is durable
     /// but the state machine couldn't apply it. Treat as divergence
@@ -81,6 +112,8 @@ impl ApplyError {
         match self {
             ApplyError::NotYetWired { .. } => "not_yet_wired",
             ApplyError::AlreadyApplied { .. } => "already_applied",
+            ApplyError::SkippedNotFound { .. } => "skipped_not_found",
+            ApplyError::SkippedInvalid { .. } => "skipped_invalid",
             ApplyError::EngineFailure { .. } => "engine_failure",
         }
     }
@@ -89,6 +122,20 @@ impl ApplyError {
     /// (the apply effectively happened or doesn't need to happen).
     pub fn is_idempotent_ok(&self) -> bool {
         matches!(self, ApplyError::AlreadyApplied { .. })
+    }
+
+    /// `true` for a deterministic, non-fatal skip: either the target
+    /// does not exist on this node ([`ApplyError::SkippedNotFound`])
+    /// or the engine deterministically rejected the request itself
+    /// ([`ApplyError::SkippedInvalid`]). Every replica sees the same
+    /// state and reaches the same verdict, and the committed entry is
+    /// a permanent no-op. Callers advance past it — it is NOT
+    /// divergence and must never fail-stop the apply worker.
+    pub fn is_non_fatal_skip(&self) -> bool {
+        matches!(
+            self,
+            ApplyError::SkippedNotFound { .. } | ApplyError::SkippedInvalid { .. }
+        )
     }
 }
 
@@ -456,10 +503,79 @@ fn apply_to_engine(
         }
         // Variants whose RFCs haven't shipped — rejected at apply time
         // exactly as before.
-        MemoryMutation::UpdateMemoryPatch { .. } => Err(ApplyError::NotYetWired {
-            variant: "UpdateMemoryPatch",
-            planned_pr: "RFC 011-A correct semantics",
-        }),
+        MemoryMutation::UpdateMemoryPatch {
+            rid,
+            text,
+            importance,
+            valence,
+            certainty,
+            metadata_patch,
+            reason,
+        } => {
+            // /v1/correct (issue #82): engine `correct` applies the patch
+            // in place — same rid, a revision row appended — and has
+            // supported this since engine v0.7.20. The applier is the
+            // last unwired hop of the replicated path.
+            //
+            // `certainty` has no engine path in `correct` today. The
+            // HTTP handler rejects it with a 400 before commit; if a
+            // certainty-carrying patch still reaches apply (another
+            // producer, a foreign log), fail as an engine failure —
+            // never NotYetWired, which the submitter tolerates and
+            // would turn into a silent no-op, and never a silent drop.
+            if certainty.is_some() {
+                return Err(ApplyError::EngineFailure {
+                    message: format!(
+                        "correct({rid}): certainty patches are not supported by engine correct() yet"
+                    ),
+                });
+            }
+            // The engine requires a non-empty reason. Wire 1.2+ payloads
+            // carry one from the HTTP handler; v1.0 / v1.1 payloads
+            // predate the field, so replaying a legacy log substitutes a
+            // stable default instead of failing on a field that did not
+            // exist when the entry was written.
+            let reason = reason
+                .as_deref()
+                .unwrap_or("cluster replication: correct via UpdateMemoryPatch");
+            match engine.correct(
+                rid,
+                text.as_deref(),
+                metadata_patch.as_ref(),
+                *importance,
+                *valence,
+                reason,
+            ) {
+                Ok(_) => Ok(()),
+                // A rid that does not exist (or was forgotten between the
+                // handler's commit and this apply) is DETERMINISTIC: every
+                // replica sees the same absence and would skip it
+                // identically. Mapping it to `EngineFailure` fail-stops the
+                // whole cluster on a permanent, non-divergent condition, so
+                // surface it as a recorded, non-fatal skip instead.
+                Err(yantrikdb::YantrikDbError::NotFound(detail)) => {
+                    Err(ApplyError::SkippedNotFound {
+                        message: format!("correct({rid}): {detail}"),
+                    })
+                }
+                // Deterministic validation rejection: the engine's
+                // provenance gate refused the merged record (an unknown
+                // `confidence_basis`, or an inference-sourced record
+                // claiming an authoritative kind). The verdict depends
+                // only on the request and the target record, so every
+                // replica reaches it identically — a recorded, non-fatal
+                // skip, NOT divergence. The handler turns it into a 400
+                // with the engine's message.
+                Err(e @ yantrikdb::YantrikDbError::ProvenanceInconsistent { .. }) => {
+                    Err(ApplyError::SkippedInvalid {
+                        message: format!("correct({rid}): {e}"),
+                    })
+                }
+                Err(e) => Err(ApplyError::EngineFailure {
+                    message: format!("correct({rid}): {e}"),
+                }),
+            }
+        }
         MemoryMutation::PurgeMemory { .. } => Err(ApplyError::NotYetWired {
             variant: "PurgeMemory",
             planned_pr: "RFC 011 PR-3",
@@ -644,6 +760,20 @@ mod tests {
             .metric_label(),
             "engine_failure"
         );
+        assert_eq!(
+            ApplyError::SkippedNotFound {
+                message: "x".into()
+            }
+            .metric_label(),
+            "skipped_not_found"
+        );
+        assert_eq!(
+            ApplyError::SkippedInvalid {
+                message: "x".into()
+            }
+            .metric_label(),
+            "skipped_invalid"
+        );
     }
 
     #[test]
@@ -665,6 +795,30 @@ mod tests {
             message: "x".into()
         }
         .is_idempotent_ok());
+        // A deterministic not-found is a non-fatal skip, but it is NOT
+        // "idempotent ok" — callers advance past it explicitly.
+        assert!(!ApplyError::SkippedNotFound {
+            message: "x".into()
+        }
+        .is_idempotent_ok());
+        assert!(ApplyError::SkippedNotFound {
+            message: "x".into()
+        }
+        .is_non_fatal_skip());
+        // A deterministic validation rejection is the same class:
+        // non-fatal skip, but NOT "idempotent ok".
+        assert!(ApplyError::SkippedInvalid {
+            message: "x".into()
+        }
+        .is_non_fatal_skip());
+        assert!(!ApplyError::SkippedInvalid {
+            message: "x".into()
+        }
+        .is_idempotent_ok());
+        assert!(!ApplyError::EngineFailure {
+            message: "x".into()
+        }
+        .is_non_fatal_skip());
     }
 
     // Compile-time pin: the OpId import keeps mutation.rs and the

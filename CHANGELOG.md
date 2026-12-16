@@ -5,6 +5,33 @@ All notable changes to `yantrikdb-server` are recorded here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`/v1/correct` now works on single-node servers** (it previously answered
+  `501 not_yet_available_over_http` in every mode). A correction applies in
+  place through the commit log: same rid, one revision row appended. In
+  cluster mode (YRP or Raft) it still returns `501
+  not_yet_available_over_http` with `deferred: true`, until the engine's
+  deterministic correction command lands (next engine minor; it did not make
+  0.30.0). Client-visible behaviour:
+  - unknown or forgotten rid → `404 memory_not_found`, nothing committed;
+  - `new_text` on a node whose engine has no embedder → `400`, nothing
+    committed;
+  - a `metadata_merge` that is not a JSON object (including `null`, which
+    would otherwise wipe the record's metadata) → `400`;
+  - an invalid `fact_key` in `metadata_merge` → `400`, nothing committed
+    (previously a retryable `503` that committed a log entry on every
+    retry);
+  - engine validation rejections (provenance / `confidence_basis`) → `400`
+    with the engine's message; the entry still commits as a recorded
+    `skipped_invalid` no-op.
+  - Single-node apply outcomes are now observable: a `tracing` warning and
+    the `yantrikdb_commit_apply_outcomes_total` counter record `applied` /
+    `skipped_not_found` / `skipped_invalid` per entry (the log row itself
+    is stamped applied at commit time).
+
 ## [0.24.0] — 2026-12-14
 
 Engine pin `0.27.0` → **`0.29.0`**, pinned to the commit tag v0.29.0 names (`6bdb2c5`). This crosses two

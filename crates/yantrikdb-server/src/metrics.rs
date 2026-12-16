@@ -138,6 +138,15 @@ pub struct MetricsStore {
     /// the namespace.
     embedder_failures: Mutex<HashMap<&'static str, u64>>,
 
+    /// Counter: single-node commit-log apply outcomes, labelled by
+    /// outcome (`applied` | `skipped_not_found` | `skipped_invalid`).
+    /// A skipped entry is stamped applied_at in the log at commit
+    /// time, so without this counter a deterministic skip (a
+    /// correction whose target was forgotten, or one the engine's
+    /// validation refused) is indistinguishable from an apply in
+    /// every surface an operator reads.
+    commit_apply_outcomes: Mutex<HashMap<&'static str, u64>>,
+
     /// Gauge: per-tenant count of rows with `embedding IS NULL`. Issue
     /// #20 — should be 0 in steady state (issue #19 closes the writer
     /// side). Hourly background healthcheck updates this. Non-zero
@@ -200,6 +209,7 @@ impl MetricsStore {
             recall_request_counts: Mutex::new(HashMap::new()),
             recall_request_top_k: Mutex::new(HashMap::new()),
             embedder_failures: Mutex::new(HashMap::new()),
+            commit_apply_outcomes: Mutex::new(HashMap::new()),
             null_embedding_counts: Mutex::new(HashMap::new()),
             enrichment_paused: Mutex::new(HashMap::new()),
             enrichment_resumed: Mutex::new(HashMap::new()),
@@ -285,6 +295,26 @@ impl MetricsStore {
                     out.push_str(&format!(
                         "yantrikdb_requests_total{{handler=\"{}\"}} {}\n",
                         handler, count,
+                    ));
+                }
+            }
+        }
+
+        // Commit-log apply outcomes, labelled by outcome. A skipped
+        // entry reads as applied in the log itself (applied_at is
+        // stamped at commit time), so this counter is the surface
+        // that separates "applied" from "deterministically skipped".
+        {
+            let map = self.commit_apply_outcomes.lock();
+            if !map.is_empty() {
+                out.push_str(
+                    "# HELP yantrikdb_commit_apply_outcomes_total Single-node commit-log apply outcomes, by outcome\n",
+                );
+                out.push_str("# TYPE yantrikdb_commit_apply_outcomes_total counter\n");
+                for (outcome, count) in map.iter() {
+                    out.push_str(&format!(
+                        "yantrikdb_commit_apply_outcomes_total{{outcome=\"{}\"}} {}\n",
+                        outcome, count
                     ));
                 }
             }
@@ -424,6 +454,22 @@ impl MetricsStore {
 pub fn increment_recall_rejected(reason: &'static str) {
     let mut map = global().recall_rejected_counts.lock();
     *map.entry(reason).or_insert(0) += 1;
+}
+
+/// Increment the single-node commit-log apply-outcome counter.
+/// `outcome` MUST be a stable label (`applied` | `skipped_not_found`
+/// | `skipped_invalid`, or an [`crate::commit::ApplyError`] metric
+/// label) — dashboards branch on it.
+pub fn record_commit_apply_outcome(outcome: &'static str) {
+    let mut map = global().commit_apply_outcomes.lock();
+    *map.entry(outcome).or_insert(0) += 1;
+}
+
+/// Read a snapshot of commit-log apply-outcome counts. For `/metrics`
+/// rendering and tests. Returns `(outcome, count)` pairs.
+pub fn commit_apply_outcome_counts() -> Vec<(&'static str, u64)> {
+    let map = global().commit_apply_outcomes.lock();
+    map.iter().map(|(k, v)| (*k, *v)).collect()
 }
 
 /// Issue #19: increment the embedder-failure counter for write paths.

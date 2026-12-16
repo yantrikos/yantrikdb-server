@@ -44,4 +44,4 @@ mod cluster_test;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;

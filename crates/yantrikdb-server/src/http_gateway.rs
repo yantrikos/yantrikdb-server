@@ -7724,6 +7724,7 @@ pub(crate) mod e2e_test_support {
             &cfg.background,
             &cfg.maintenance,
             crate::background::WriteAcceptanceGate::standalone(),
+            None,
         );
         let admission = crate::admission::AdmissionState::new(Default::default());
         // Production-shaped single-node commit path (issue #37 lesson: a

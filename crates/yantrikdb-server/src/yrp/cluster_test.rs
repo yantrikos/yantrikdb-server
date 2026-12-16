@@ -727,6 +727,7 @@ async fn spawn_node_inner(node_id: u64, peers: Vec<YrpPeer>, port: u16) -> Node 
         &cfg.background,
         &cfg.maintenance,
         crate::background::WriteAcceptanceGate::standalone(),
+        None,
     );
     let admission = crate::admission::AdmissionState::new(Default::default());
     let jobs: Arc<dyn crate::jobs::JobQueue> =

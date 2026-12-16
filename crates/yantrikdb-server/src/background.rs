@@ -58,6 +58,34 @@ impl std::fmt::Debug for WriteAcceptanceGate {
     }
 }
 
+/// Why the consolidation worker is suppressed on this node, when it is.
+///
+/// Issue #122 (maintainer decision, 2026-12-15): consolidation merges
+/// near-duplicate records using this node's local state. While
+/// replication is active every node holds the same log but not
+/// necessarily the same local view at the same moment, so per-node
+/// consolidation makes replicas diverge. The worker therefore does not
+/// start at all on a replicated node; single-node behaviour is
+/// unchanged. Leader-only replicated consolidation is a later step,
+/// after the engine's deterministic correction command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsolidationSuppression {
+    /// YRP (RFC 028) replication is active.
+    Yrp,
+    /// Legacy raft-lite replication is active.
+    RaftLite,
+}
+
+impl ConsolidationSuppression {
+    /// Human-readable replication engine name for the startup log line.
+    pub fn engine_name(&self) -> &'static str {
+        match self {
+            Self::Yrp => "YRP",
+            Self::RaftLite => "raft-lite",
+        }
+    }
+}
+
 /// Manages background worker tasks per database.
 pub struct WorkerRegistry {
     workers: Mutex<HashMap<i64, DatabaseWorkers>>,
@@ -66,10 +94,17 @@ pub struct WorkerRegistry {
     maintenance: MaintenanceSection,
     /// Cluster write-acceptance gate for the maintenance loop.
     write_gate: WriteAcceptanceGate,
+    /// Issue #122: when replication is active, the consolidation worker
+    /// never starts (see [`ConsolidationSuppression`]).
+    consolidation_suppression: Option<ConsolidationSuppression>,
 }
 
 struct DatabaseWorkers {
     cancel: CancellationToken,
+    /// Whether the consolidation worker was spawned for this database.
+    /// False on replicated nodes (issue #122) and when the operator set
+    /// `consolidation_interval_minutes = 0`.
+    consolidation_started: bool,
     /// Kept alive so the task handles drop when this struct drops, which
     /// cancels the associated tasks via Drop. Never read explicitly — the
     /// Drop behaviour is the whole point.
@@ -82,12 +117,26 @@ impl WorkerRegistry {
         config: &BackgroundSection,
         maintenance: &MaintenanceSection,
         write_gate: WriteAcceptanceGate,
+        consolidation_suppression: Option<ConsolidationSuppression>,
     ) -> Self {
+        // Issue #122: the registry is built exactly once per server
+        // start, so this is the one startup line that says the
+        // consolidation worker is off, and why.
+        if let Some(suppression) = consolidation_suppression {
+            tracing::info!(
+                replication = suppression.engine_name(),
+                "consolidation worker is OFF: per-node consolidation does not \
+                 run while replication is active, because each node would \
+                 merge from its own local view and the replicas would \
+                 diverge (issue #122)"
+            );
+        }
         Self {
             workers: Mutex::new(HashMap::new()),
             config: config.clone(),
             maintenance: maintenance.clone(),
             write_gate,
+            consolidation_suppression,
         }
     }
 
@@ -102,8 +151,14 @@ impl WorkerRegistry {
         let cancel = CancellationToken::new();
         let mut handles = Vec::new();
 
-        // Consolidation worker
-        if self.config.consolidation_interval_minutes > 0 {
+        // Consolidation worker. Issue #122: suppressed entirely while
+        // replication is active — the gate is at spawn time, not per
+        // tick, so a replicated node never runs a local merge, not even
+        // during a leader-only window.
+        let mut consolidation_started = false;
+        if self.config.consolidation_interval_minutes > 0
+            && self.consolidation_suppression.is_none()
+        {
             let interval = Duration::from_secs(self.config.consolidation_interval_minutes * 60);
             let engine = Arc::clone(&engine);
             let token = cancel.clone();
@@ -112,6 +167,7 @@ impl WorkerRegistry {
             handles.push(tokio::spawn(async move {
                 consolidation_loop(engine, interval, token, name, pause_threshold).await;
             }));
+            consolidation_started = true;
         }
 
         // Decay sweep worker
@@ -210,7 +266,14 @@ impl WorkerRegistry {
             "background workers started"
         );
 
-        workers.insert(db_id, DatabaseWorkers { cancel, handles });
+        workers.insert(
+            db_id,
+            DatabaseWorkers {
+                cancel,
+                consolidation_started,
+                handles,
+            },
+        );
     }
 
     /// Stop background workers for a database.
@@ -243,6 +306,20 @@ impl WorkerRegistry {
     #[allow(dead_code)]
     pub fn active_count(&self) -> usize {
         self.workers.lock().len()
+    }
+
+    /// Whether the consolidation worker was started for a database.
+    ///
+    /// Not currently called from production paths — used by the
+    /// issue #122 mode tests and reserved for the /metrics and /health
+    /// endpoints alongside [`Self::active_count`].
+    #[allow(dead_code)]
+    pub fn consolidation_running(&self, db_id: i64) -> bool {
+        self.workers
+            .lock()
+            .get(&db_id)
+            .map(|w| w.consolidation_started)
+            .unwrap_or(false)
     }
 }
 
@@ -938,5 +1015,58 @@ mod tests {
         // Promoted to leader: now it runs.
         leader.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(gate.accepts_writes());
+    }
+
+    // ── Issue #122: consolidation worker gate ─────────────────────
+
+    fn registry_with_suppression(suppression: Option<ConsolidationSuppression>) -> WorkerRegistry {
+        WorkerRegistry::new(
+            &BackgroundSection::default(),
+            &MaintenanceSection::default(),
+            WriteAcceptanceGate::standalone(),
+            suppression,
+        )
+    }
+
+    /// Start the per-database workers against a scratch engine and
+    /// report whether the consolidation worker was among them.
+    fn consolidation_started(suppression: Option<ConsolidationSuppression>) -> bool {
+        let registry = registry_with_suppression(suppression);
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("issue122.db");
+        let engine =
+            Arc::new(YantrikDB::new(db_path.to_str().unwrap(), 8).expect("scratch engine"));
+        registry.start_for_database(1, "issue122".to_string(), engine);
+        let started = registry.consolidation_running(1);
+        registry.stop_all();
+        started
+    }
+
+    #[test]
+    fn issue122_suppression_names_its_replication_engine() {
+        // The startup log line names the engine; pin the strings.
+        assert_eq!(ConsolidationSuppression::Yrp.engine_name(), "YRP");
+        assert_eq!(
+            ConsolidationSuppression::RaftLite.engine_name(),
+            "raft-lite"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue122_single_node_starts_consolidation_worker() {
+        // No replication: behaviour unchanged, the worker starts.
+        assert!(consolidation_started(None));
+    }
+
+    #[tokio::test]
+    async fn issue122_yrp_suppresses_consolidation_worker() {
+        assert!(!consolidation_started(Some(ConsolidationSuppression::Yrp)));
+    }
+
+    #[tokio::test]
+    async fn issue122_raft_lite_suppresses_consolidation_worker() {
+        assert!(!consolidation_started(Some(
+            ConsolidationSuppression::RaftLite
+        )));
     }
 }

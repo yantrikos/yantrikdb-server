@@ -183,6 +183,7 @@ pub async fn spawn_node(
         &cfg.background,
         &cfg.maintenance,
         crate::background::WriteAcceptanceGate::standalone(),
+        None,
     );
     let admission = crate::admission::AdmissionState::new(Default::default());
     let jobs: Arc<dyn crate::jobs::JobQueue> =

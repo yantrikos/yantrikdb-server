@@ -1906,8 +1906,24 @@ async fn run_server(mut cfg: ServerConfig) -> anyhow::Result<()> {
                 true
             })
         };
-        let workers =
-            background::WorkerRegistry::new(&cfg.background, &cfg.maintenance, write_gate);
+        // Issue #122 (maintainer decision, 2026-12-15): when YRP or Raft
+        // replication is active, the consolidation worker does not
+        // start. Replication is active exactly when one of the two
+        // replication assemblies above was built: the YRP handle, or
+        // the legacy raft-lite cluster context.
+        let consolidation_suppression = if yrp_handle.is_some() {
+            Some(background::ConsolidationSuppression::Yrp)
+        } else if cluster_ctx.is_some() {
+            Some(background::ConsolidationSuppression::RaftLite)
+        } else {
+            None
+        };
+        let workers = background::WorkerRegistry::new(
+            &cfg.background,
+            &cfg.maintenance,
+            write_gate,
+            consolidation_suppression,
+        );
 
         // RFC 031: content-addressed pack store + shared reconcile status.
         let pack_store =

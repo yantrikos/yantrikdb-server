@@ -1876,6 +1876,81 @@ async fn remember_batch(
     })))
 }
 
+/// Inclusive creation-time bounds in Unix seconds. MCP sends both
+/// bounds in an array. HTTP callers can also specify just one end.
+struct RequestedTimeWindow {
+    since: Option<f64>,
+    until: Option<f64>,
+}
+
+impl RequestedTimeWindow {
+    /// The engine tuple: inclusive `[start, end]` on `created_at`. Open
+    /// ends widen to the representable extremes — the engine filter is a
+    /// plain comparison, so MIN/MAX mean "no bound on this side".
+    fn engine_tuple(&self) -> (f64, f64) {
+        (
+            self.since.unwrap_or(f64::MIN),
+            self.until.unwrap_or(f64::MAX),
+        )
+    }
+
+    /// Keep open ends as null on the wire.
+    fn echo(&self) -> Value {
+        json!({ "since": self.since, "until": self.until })
+    }
+}
+
+fn parse_time_window(body: &Value) -> Result<Option<RequestedTimeWindow>, AppError> {
+    fn num_field(body: &Value, key: &str) -> Result<Option<f64>, AppError> {
+        match body.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+                app_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("'{key}' must be epoch seconds (a JSON number), got {v}"),
+                )
+            }),
+        }
+    }
+    let mut since = num_field(body, "since")?;
+    let mut until = num_field(body, "until")?;
+    if let Some(v) = body.get("time_window").filter(|v| !v.is_null()) {
+        if since.is_some() || until.is_some() {
+            return Err(app_error(
+                StatusCode::BAD_REQUEST,
+                "use either 'time_window' or 'since'/'until'",
+            ));
+        }
+        let arr = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+            app_error(
+                StatusCode::BAD_REQUEST,
+                "'time_window' must be a [since, until] pair of epoch seconds",
+            )
+        })?;
+        let bound = |i: usize| -> Result<f64, AppError> {
+            arr[i].as_f64().ok_or_else(|| {
+                app_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "'time_window[{i}]' must be epoch seconds (a JSON number), got {}",
+                        arr[i]
+                    ),
+                )
+            })
+        };
+        since = Some(bound(0)?);
+        until = Some(bound(1)?);
+    }
+    match (since, until) {
+        (None, None) => Ok(None),
+        (Some(s), Some(u)) if s > u => Err(app_error(
+            StatusCode::BAD_REQUEST,
+            format!("empty time window: since ({s}) is after until ({u})"),
+        )),
+        _ => Ok(Some(RequestedTimeWindow { since, until })),
+    }
+}
+
 async fn recall(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -1938,6 +2013,8 @@ async fn recall(
         }
     };
 
+    let time_window = parse_time_window(&body)?;
+
     let (_, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
@@ -1992,9 +2069,15 @@ async fn recall(
             .get("skip_reinforce")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        time_window: time_window.as_ref().map(RequestedTimeWindow::engine_tuple),
     };
     let mut resp = execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await?;
     annotate_fts5_fallback(&mut resp);
+    if let Some(w) = &time_window {
+        // Echo the applied window (mcp PR #31 convention) so callers can
+        // tell filtered-empty from parameter-ignored.
+        resp.0["time_window"] = w.echo();
+    }
     Ok(resp)
 }
 
@@ -5366,10 +5449,11 @@ async fn skill_search(
         .get("skill_type")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let time_window = parse_time_window(&body)?;
 
     // Overfetch to allow post-filter to land top_k after exclusion.
     let fetch_k = (top_k * 4).max(20);
-    execute_cmd_with_post_filter(
+    let mut resp = execute_cmd_with_post_filter(
         engine,
         Command::Recall {
             query,
@@ -5387,6 +5471,7 @@ async fn skill_search(
             // Pre-existing behavior preserved: skill search reinforces the
             // hits it returns (it is a user-facing retrieval, not a probe).
             skip_reinforce: false,
+            time_window: time_window.as_ref().map(RequestedTimeWindow::engine_tuple),
         },
         state.control.clone(),
         &state.inflight,
@@ -5394,7 +5479,11 @@ async fn skill_search(
         skill_type_filter,
         top_k,
     )
-    .await
+    .await?;
+    if let Some(w) = &time_window {
+        resp.0["time_window"] = w.echo();
+    }
+    Ok(resp)
 }
 
 /// `POST /v1/skills/{skill_id}/outcome` — append-only outcome log. Engine
@@ -10200,5 +10289,352 @@ mod studio_embed_tests {
                 "inline <script> in index.html: {head}"
             );
         }
+    }
+}
+
+// Exercise the production router and the real engine together.
+#[cfg(test)]
+mod recall_time_window_regressions {
+    use super::e2e_test_support::{build_fixture_with_dim, post_body, E2eFixture};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    /// 2019-01-01T00:00:00Z — the backdated (historical-import) side.
+    const T_OLD: f64 = 1_546_300_800.0;
+    /// 2020-01-01T00:00:00Z — the cut between old and new.
+    const T_CUT: f64 = 1_577_836_800.0;
+
+    fn engine_of(fx: &E2eFixture) -> Arc<yantrikdb::YantrikDB> {
+        let rec = fx
+            .state
+            .control
+            .lock()
+            .get_database(&fx.tenant_namespace)
+            .expect("control lookup")
+            .expect("tenant row exists");
+        fx.state.pool.get_engine(&rec).expect("engine loads")
+    }
+
+    /// Record a row with a caller-controlled creation time (`created_at`),
+    /// via the same engine-atomic path /v1/remember uses for keyed
+    /// writes. Long half-life so a 2019 row still ranks in 2026.
+    fn record_text_at(engine: &yantrikdb::YantrikDB, text: &str, created_at: f64) -> String {
+        engine
+            .record_text_with_idempotency(
+                text,
+                "semantic",
+                0.9,
+                0.0,
+                87_600.0,
+                &json!({}),
+                "",
+                1.0,
+                "",
+                "user",
+                None,
+                None,
+                Some(created_at),
+            )
+            .expect("record_text_with_idempotency")
+    }
+
+    /// A skill-substrate row shaped the way /v1/skills/define writes them
+    /// (procedural + skill_substrate namespace + skill domain), backdated.
+    fn record_skill_at(engine: &yantrikdb::YantrikDB, text: &str, created_at: f64) -> String {
+        engine
+            .record_text_with_idempotency(
+                text,
+                "procedural",
+                0.9,
+                0.0,
+                87_600.0,
+                &json!({"skill_type": "technique"}),
+                super::SKILL_NAMESPACE,
+                1.0,
+                "skill",
+                "user",
+                None,
+                None,
+                Some(created_at),
+            )
+            .expect("record skill row")
+    }
+
+    fn result_rids(body: &[u8]) -> Vec<String> {
+        let v: Value = serde_json::from_slice(body).expect("json body");
+        v["results"]
+            .as_array()
+            .expect("results array")
+            .iter()
+            .map(|r| r["rid"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn recall_since_filters_out_of_window_rows_and_echoes_window() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let engine = engine_of(&fx);
+        let old = record_text_at(&engine, "the standup meeting time is nine am", T_OLD);
+        let new = record_text_at(
+            &engine,
+            "the standup meeting time is ten am",
+            T_CUT + 86_400.0,
+        );
+
+        // Sanity: no window → both rows are reachable.
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/recall",
+            Some(&fx.raw_token),
+            r#"{"query":"standup meeting time","top_k":10}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+        let rids = result_rids(&body);
+        assert!(
+            rids.contains(&old) && rids.contains(&new),
+            "sanity: both rows reachable without a window; got {rids:?}"
+        );
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v.get("time_window").is_none(),
+            "no window requested → no window echoed"
+        );
+
+        // since = the cut → only the new row. Old code dropped the field,
+        // so the 2019 row came back as if it were in-window.
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/recall",
+            Some(&fx.raw_token),
+            &json!({"query": "standup meeting time", "top_k": 10, "since": T_CUT}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+        let rids = result_rids(&body);
+        assert!(
+            rids.contains(&new),
+            "in-window row must survive the filter; got {rids:?}"
+        );
+        assert!(
+            !rids.contains(&old),
+            "since={T_CUT} must exclude the 2019 row (old code dropped the \
+             field and returned it); got {rids:?}"
+        );
+        // Echo (mcp PR #31 convention): applied window travels with the
+        // results; the open end echoes null.
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["time_window"]["since"], json!(T_CUT));
+        assert_eq!(v["time_window"]["until"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn recall_until_bounds_the_other_side() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let engine = engine_of(&fx);
+        let old = record_text_at(&engine, "the retro cadence is biweekly", T_OLD);
+        let new = record_text_at(&engine, "the retro cadence is weekly", T_CUT + 86_400.0);
+
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/recall",
+            Some(&fx.raw_token),
+            &json!({"query": "retro cadence", "top_k": 10, "until": T_CUT}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+        let rids = result_rids(&body);
+        assert!(
+            rids.contains(&old),
+            "the 2019 row is inside until={T_CUT}; got {rids:?}"
+        );
+        assert!(
+            !rids.contains(&new),
+            "until={T_CUT} must exclude the newer row; got {rids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recall_accepts_the_mcp_time_window_array_spelling() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let engine = engine_of(&fx);
+        let old = record_text_at(&engine, "the oncall rotation owner is dana", T_OLD);
+        let new = record_text_at(
+            &engine,
+            "the oncall rotation owner is arjun",
+            T_CUT + 86_400.0,
+        );
+
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/recall",
+            Some(&fx.raw_token),
+            &json!({
+                "query": "oncall rotation owner",
+                "top_k": 10,
+                "time_window": [T_OLD - 10.0, T_OLD + 10.0],
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+        let rids = result_rids(&body);
+        assert!(
+            rids.contains(&old),
+            "row inside the array window must return; got {rids:?}"
+        );
+        assert!(
+            !rids.contains(&new),
+            "row outside the array window must be excluded (old code \
+             dropped `time_window` entirely); got {rids:?}"
+        );
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["time_window"]["since"], json!(T_OLD - 10.0));
+        assert_eq!(v["time_window"]["until"], json!(T_OLD + 10.0));
+    }
+
+    #[tokio::test]
+    async fn embedding_recall_applies_inclusive_bounds_before_top_k() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let engine = engine_of(&fx);
+        let old = record_text_at(&engine, "oncall rotation owner dana", T_OLD);
+        let query = "oncall rotation owner arjun";
+        let new = record_text_at(&engine, query, T_CUT);
+        let mut request = json!({
+            "query": query,
+            "query_embedding": engine.embed(query).unwrap(),
+            "top_k": 1,
+            "skip_reinforce": true
+        });
+        for expected in [new, old] {
+            let (status, body) = post_body(
+                fx.state.clone(),
+                "/v1/recall",
+                Some(&fx.raw_token),
+                &request.to_string(),
+            )
+            .await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(result_rids(&body), vec![expected]);
+            request["time_window"] = json!([T_OLD, T_OLD]);
+        }
+    }
+
+    #[tokio::test]
+    async fn recall_rejects_malformed_windows_loudly() {
+        let fx = build_fixture_with_dim("acme", 64);
+
+        for invalid in [
+            json!({"query":"anything","since":1,"time_window":[1,2]}),
+            json!({"query":"anything","time_window":[1,"bad"]}),
+        ] {
+            let (status, _) = post_body(
+                fx.state.clone(),
+                "/v1/recall",
+                Some(&fx.raw_token),
+                &invalid.to_string(),
+            )
+            .await;
+            assert_eq!(status, 400, "accepted {invalid}");
+        }
+
+        // Non-numeric `since` (the mcp parses "2026-08-01" client-side;
+        // a raw HTTP caller sending the string must get a 400, not a
+        // silently unfiltered result set).
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/recall",
+            Some(&fx.raw_token),
+            r#"{"query":"anything","top_k":5,"since":"2026-08-01"}"#,
+        )
+        .await;
+        assert_eq!(
+            status,
+            400,
+            "string since must 400: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // Inverted window can only return the empty set — refuse loudly.
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/recall",
+            Some(&fx.raw_token),
+            &json!({"query": "anything", "top_k": 5, "since": T_CUT, "until": T_OLD}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            400,
+            "inverted window must 400: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // Malformed array spelling.
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/recall",
+            Some(&fx.raw_token),
+            &json!({"query": "anything", "top_k": 5, "time_window": [T_OLD]}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            400,
+            "one-element time_window must 400: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_search_honors_the_same_window() {
+        // Sibling surface: /v1/skills/search is recall-shaped (it builds
+        // the same Command::Recall). The project's most-repeated failure
+        // is fixing the named instance and leaving the category — this
+        // pins the category.
+        let fx = build_fixture_with_dim("acme", 64);
+        let engine = engine_of(&fx);
+        let old = record_skill_at(&engine, "Skill: rollback a bad deploy quickly", T_OLD);
+        let new = record_skill_at(
+            &engine,
+            "Skill: rollback a bad deploy with canary weights",
+            T_CUT + 86_400.0,
+        );
+
+        // Sanity: no window → both skills reachable.
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/skills/search",
+            Some(&fx.raw_token),
+            r#"{"query":"rollback a bad deploy","top_k":10}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+        let rids = result_rids(&body);
+        assert!(
+            rids.contains(&old) && rids.contains(&new),
+            "sanity: both skills reachable without a window; got {rids:?}"
+        );
+
+        let (status, body) = post_body(
+            fx.state.clone(),
+            "/v1/skills/search",
+            Some(&fx.raw_token),
+            &json!({"query": "rollback a bad deploy", "top_k": 10, "since": T_CUT}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "body: {}", String::from_utf8_lossy(&body));
+        let rids = result_rids(&body);
+        assert!(
+            rids.contains(&new),
+            "in-window skill must survive; got {rids:?}"
+        );
+        assert!(
+            !rids.contains(&old),
+            "since={T_CUT} must exclude the backdated skill (old code had \
+             no window on this surface at all); got {rids:?}"
+        );
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["time_window"]["since"], json!(T_CUT));
     }
 }

@@ -276,6 +276,13 @@ curl -X POST http://192.168.4.180:7438/v1/recall \
   -d '{"query": "who leads engineering", "top_k": 5}'
 ```
 
+To filter by creation time, add `"time_window": [1767225600, 1767311999]`
+to the recall body. Both endpoints are inclusive Unix timestamps in seconds
+and apply to `created_at`. You can also send `since`, `until`, or both as
+numbers. Use one format per request. A filtered response echoes the applied
+bounds in `time_window`, with `null` for an open end. These bounds refer to
+when the memory was saved or backdated. A date mentioned in its text can differ.
+
 ## Python SDK
 
 ```bash

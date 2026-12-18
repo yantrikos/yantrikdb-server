@@ -147,6 +147,7 @@ pub fn execute_with_guard(
             include_superseded,
             certainty_min,
             skip_reinforce,
+            time_window,
         } => {
             // Handoff 1b fix 1: EVERY branch goes through the full
             // `db.recall()` path. The old no-filter branch routed to
@@ -158,7 +159,7 @@ pub fn execute_with_guard(
                 db.recall(
                     &emb,
                     top_k,
-                    None,
+                    time_window,
                     memory_type.as_deref(),
                     include_consolidated,
                     expand_entities,
@@ -178,7 +179,7 @@ pub fn execute_with_guard(
                 db.recall(
                     &emb,
                     top_k,
-                    None,
+                    time_window,
                     memory_type.as_deref(),
                     include_consolidated,
                     expand_entities,

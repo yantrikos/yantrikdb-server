@@ -459,9 +459,10 @@ fn frame_to_command(frame: &Frame) -> anyhow::Result<Command> {
                 include_superseded: false,
                 // Same story for the handoff-1b fields: not in RecallRequest
                 // yet, so wire clients get the pre-existing defaults (no
-                // certainty filter, reinforcing recall).
+                // certainty filter, reinforcing recall, no time window).
                 certainty_min: None,
                 skip_reinforce: false,
+                time_window: None,
             })
         }
         OpCode::Forget => {

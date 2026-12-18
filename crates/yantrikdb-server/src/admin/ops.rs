@@ -522,6 +522,7 @@ pub(super) async fn recall(
             .unwrap_or(false),
         certainty_min: None,
         skip_reinforce: true,
+        time_window: None,
     };
     let start = Instant::now();
     let Json(mut out) = tokio::time::timeout(

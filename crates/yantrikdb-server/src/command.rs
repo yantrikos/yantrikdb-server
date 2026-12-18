@@ -50,6 +50,8 @@ pub enum Command {
         /// the tuning signal — on followers a reinforcing recall is also
         /// an unreplicated local write.
         skip_reinforce: bool,
+        /// Inclusive created_at bounds in Unix seconds.
+        time_window: Option<(f64, f64)>,
     },
     Forget {
         rid: String,

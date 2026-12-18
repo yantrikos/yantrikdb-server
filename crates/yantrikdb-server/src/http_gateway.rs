@@ -10371,6 +10371,45 @@ mod recall_time_window_regressions {
     }
 
     #[tokio::test]
+    async fn recall_history_identifies_the_replacement() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let engine = engine_of(&fx);
+        let old = record_text_at(&engine, "standup meeting at nine", T_OLD);
+        let new = record_text_at(&engine, "standup meeting cancelled", T_CUT);
+        engine
+            .link(
+                &new,
+                &yantrikdb::types::RecordLink {
+                    target_rid: old.clone(),
+                    link_type: yantrikdb::types::LinkType::Supersedes,
+                },
+            )
+            .unwrap();
+
+        for history in [false, true] {
+            let (status, body) = post_body(
+                fx.state.clone(),
+                "/v1/recall",
+                Some(&fx.raw_token),
+                &json!({"query":"standup meeting", "include_superseded":history}).to_string(),
+            )
+            .await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let payload: Value = serde_json::from_slice(&body).unwrap();
+            let rows = payload["results"].as_array().unwrap();
+            let current = rows.iter().find(|r| r["rid"] == new).unwrap();
+            assert_eq!(current["current_status"], "active");
+            assert!(current["superseded_by"].is_null());
+            let earlier = rows.iter().find(|r| r["rid"] == old);
+            assert_eq!(earlier.is_some(), history);
+            if let Some(row) = earlier {
+                assert_eq!(row["current_status"], "superseded");
+                assert_eq!(row["superseded_by"], new);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn recall_since_filters_out_of_window_rows_and_echoes_window() {
         let fx = build_fixture_with_dim("acme", 64);
         let engine = engine_of(&fx);

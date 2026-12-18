@@ -206,6 +206,8 @@ pub fn execute_with_guard(
                         "score": r.score,
                         "importance": r.importance,
                         "created_at": r.created_at,
+                        "current_status": r.current_status,
+                        "superseded_by": r.superseded_by,
                         "why_retrieved": r.why_retrieved,
                         "metadata": r.metadata,
                         "namespace": r.namespace,

@@ -1951,6 +1951,61 @@ fn parse_time_window(body: &Value) -> Result<Option<RequestedTimeWindow>, AppErr
     }
 }
 
+/// A versioned read for clients assembling episodes. Use the regular handler
+/// for admission, tenant resolution and time filtering. Older servers must
+/// reject this route instead of silently reinforcing a candidate pool.
+async fn episode_candidates(
+    state: State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> AppResult {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        query: String,
+        namespace: String,
+        domain: Option<String>,
+        source: Option<String>,
+        memory_type: Option<String>,
+        time_window: Option<[f64; 2]>,
+    }
+    let req: Request = serde_json::from_value(body)
+        .map_err(|_| app_error(StatusCode::BAD_REQUEST, "invalid episode candidate request"))?;
+    if req.query.trim().is_empty() || req.namespace.trim().is_empty() {
+        return Err(app_error(
+            StatusCode::BAD_REQUEST,
+            "expected query and namespace",
+        ));
+    }
+    let input = json!({
+        "query": req.query, "namespace": req.namespace, "top_k": 40,
+        "domain": req.domain, "source": req.source, "memory_type": req.memory_type,
+        "time_window": req.time_window, "expand_entities": false, "skip_reinforce": true,
+    });
+    let Json(mut response) = recall(state, headers, Json(input)).await?;
+    let rows = response["results"]
+        .as_array_mut()
+        .ok_or_else(|| app_error(StatusCode::INTERNAL_SERVER_ERROR, "missing episode results"))?;
+    // On legacy stores even ordinary recall can contain a predecessor.
+    rows.retain(|row| row["current_status"] == "active" && row["superseded_by"].is_null());
+    for row in rows.iter_mut() {
+        let mut meta = json!({});
+        for field in ["speaker", "session_id", "turn_index"] {
+            if let Some(value) = row["metadata"].get(field) {
+                if (field != "turn_index" && value.is_string())
+                    || (field == "turn_index" && value.is_u64())
+                {
+                    meta[field] = value.clone();
+                }
+            }
+        }
+        row["metadata"] = meta;
+    }
+    Ok(Json(
+        json!({"episode_version": 1, "results": rows, "total": rows.len()}),
+    ))
+}
+
 async fn recall(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -6919,6 +6974,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/remember", post(remember))
         .route("/v1/remember/batch", post(remember_batch))
         .route("/v1/recall", post(recall))
+        .route("/v1/recall/episode-candidates", post(episode_candidates))
         .route("/v1/forget", post(forget))
         // RFC 027 / v0.8.25 (pillar 2: lifecycle) — session boot + capture.
         .route("/v1/session/digest", get(session_digest))
@@ -10530,6 +10586,87 @@ mod recall_time_window_regressions {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["time_window"]["since"], json!(T_OLD - 10.0));
         assert_eq!(v["time_window"]["until"], json!(T_OLD + 10.0));
+    }
+
+    #[tokio::test]
+    async fn episode_candidates_are_scoped_projected_and_unreinforced() {
+        let fx = build_fixture_with_dim("acme", 64);
+        let engine = engine_of(&fx);
+        let path = "/v1/recall/episode-candidates";
+        let metadata =
+            json!({"speaker":"Maya","session_id":"trip","turn_index":2,"private":"omit"});
+        let mut expected = String::new();
+        for (ns, stamp) in [("team", T_OLD), ("other", T_OLD), ("team", T_CUT)] {
+            let id = engine
+                .record_text_with_idempotency(
+                    "Maya: I picked the art gallery",
+                    "episodic",
+                    0.9,
+                    0.0,
+                    87600.0,
+                    &metadata,
+                    ns,
+                    1.0,
+                    "trip",
+                    "user",
+                    None,
+                    None,
+                    Some(stamp),
+                )
+                .unwrap();
+            if ns == "team" && stamp == T_OLD {
+                expected = id;
+            }
+        }
+        let request = json!({"query":"art gallery", "namespace":"team", "domain":"trip",
+                             "time_window":[T_OLD,T_OLD]})
+        .to_string();
+        let (status, body) = post_body(fx.state.clone(), path, Some(&fx.raw_token), &request).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["episode_version"], 1);
+        assert_eq!(result_rids(&body), vec![expected.clone()]);
+        assert_eq!(
+            v["results"][0]["metadata"],
+            json!({"speaker":"Maya","session_id":"trip","turn_index":2})
+        );
+        assert_eq!(v["results"][0]["namespace"], "team");
+        assert_eq!(v["results"][0]["current_status"], "active");
+        let count: i64 = engine
+            .conn()
+            .query_row(
+                "SELECT access_count FROM memories WHERE rid=?1",
+                rusqlite::params![expected],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let (status, _) = post_body(fx.state.clone(), path, None, &request).await;
+        assert_ne!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn episode_candidates_reject_unsupported_or_ambiguous_searches() {
+        let fx = build_fixture_with_dim("acme", 64);
+        for body in [
+            json!({"query":"x"}),
+            json!({"query":"x","namespace":" "}),
+            json!({"query":"x","namespace":"a","skip_reinforce":false}),
+            json!({"query":"x","namespace":"a","include_superseded":true}),
+            json!({"query":"x","namespace":"a","time_window":[3,1]}),
+            json!({"query":"x","namespace":"a","event_after":10}),
+            json!({"query":"x","namespace":"a","top_k":41}),
+            json!({"query":"x","namespace":"a","domain":42}),
+        ] {
+            let (status, _) = post_body(
+                fx.state.clone(),
+                "/v1/recall/episode-candidates",
+                Some(&fx.raw_token),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(status, 400, "{body}");
+        }
     }
 
     #[tokio::test]

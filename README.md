@@ -230,9 +230,9 @@ That's the newest throughput data checked into the repo — it hasn't been re-ru
 
 ## Status
 
-**v0.22.0** — in production use. The embeddable engine has been used in production by the YantrikOS ecosystem since early 2026; the network server runs live on a multi-node Proxmox cluster with multiple tenants.
+**v0.24.0** — in production use. The embeddable engine has been used in production by the YantrikOS ecosystem since early 2026; the network server runs live on a multi-node Proxmox cluster with multiple tenants.
 
-Since the early alpha line, the server has moved from a raft-lite prototype to **openraft-based HA clustering** (2-voter + 1-witness), added **mounted read-only memory packs** (`/v1/packs`, `/v1/pack-context`), reached **HTTP route parity** with the embedded engine (RFC 032), and picked up the engine's **claim grounding + temporal validity windows** on recalled claims and its more precise entity/relation extraction. As of v0.20.0 it also ships **Studio**, a built-in admin console at `/admin` (dashboard, memory browser, query console, conflict review, and cluster ops), embedded in the binary with no separate install. Since v0.20.0, the Docker image's default embedder strategy became `auto` (v0.21.0) — a fresh data volume gets `potion-base-8M`, an existing one keeps whatever embedder it was built with — and the engine pin moved to v0.26.0 (v0.22.0), which ships a schema migration (v54→v55) applied automatically the first time a tenant database is opened. Operational hardening from the original hardening sprint — `parking_lot` mutexes with runtime deadlock detection, per-handler Prometheus metrics, chaos-tested failover, per-tenant quotas — remains in place and has kept pace release-to-release.
+Since the early alpha line, the server has moved from a raft-lite prototype to **openraft-based HA clustering** (2-voter + 1-witness), added **mounted read-only memory packs** (`/v1/packs`, `/v1/pack-context`), reached **HTTP route parity** with the embedded engine (RFC 032), and picked up the engine's **claim grounding + temporal validity windows** on recalled claims and its more precise entity/relation extraction. As of v0.20.0 it also ships **Studio**, a built-in admin console at `/admin` (dashboard, memory browser, query console, conflict review, and cluster ops), embedded in the binary with no separate install. Since v0.20.0, the Docker image's default embedder strategy became `auto` (v0.21.0) — a fresh data volume gets `potion-base-8M`, an existing one keeps whatever embedder it was built with. The engine pin has since moved to **v0.29.0** (v0.24.0), crossing two schema migrations applied automatically the first time a tenant database is opened: v54→v55 (v0.22.0, a nullable `consolidation_members.prior_importance` column) and v55→v56 (v0.24.0, a nullable `memories.fact_key` column and its index). v0.23.0 also brought `cargo audit` to zero open advisories. Operational hardening from the original hardening sprint — `parking_lot` mutexes with runtime deadlock detection, per-handler Prometheus metrics, chaos-tested failover, per-tenant quotas — remains in place and has kept pace release-to-release.
 
 Full per-release detail, including engine-pin changes and test-suite results for each version, is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -420,6 +420,21 @@ db.upcoming(days=7)  # memories with approaching deadlines
 | [yantrikdb-hermes-plugin](https://github.com/yantrikos/yantrikdb-hermes-plugin) | Memory provider for NousResearch/hermes-agent, with a reproducible recall benchmark | `pip install yantrikdb-hermes-plugin` | [GitHub](https://github.com/yantrikos/yantrikdb-hermes-plugin) · [PyPI](https://pypi.org/project/yantrikdb-hermes-plugin/) |
 | [yantrik-memory](https://github.com/yantrikos/yantrik-memory) | Framework-agnostic Python memory layer — traits, bond evolution, knowledge graph | `pip install yantrik-memory` | [GitHub](https://github.com/yantrikos/yantrik-memory) · [PyPI](https://pypi.org/project/yantrik-memory/) |
 | [openclaw-memory-yantrikdb](https://github.com/yantrikos/openclaw-memory-yantrikdb) | OpenClaw memory plugin — conflict-aware session briefings, recall with retrieval reasons, auto-capture | `openclaw plugins install npm:@yantrikos/openclaw-memory-yantrikdb` | [GitHub](https://github.com/yantrikos/openclaw-memory-yantrikdb) |
+| [chronicler](https://github.com/yantrikos/chronicler) | Self-hosted AI roleplay client with memory that survives long campaigns | `docker compose up -d` | [GitHub](https://github.com/yantrikos/chronicler) |
+| [tier](https://github.com/yantrikos/tier) | Adapts tool presentation to model size, for small-model tool-selection accuracy | `pip install yantrikos-sdk` | [GitHub](https://github.com/yantrikos/tier) · [PyPI](https://pypi.org/project/yantrikos-sdk/) |
+
+Other tools from the same author, not on the YantrikDB engine:
+
+| Package | What | Install | Source |
+|---------|------|---------|--------|
+| [brainstorm-mcp](https://github.com/spranab/brainstorm-mcp) | Multi-round AI brainstorming debates between GPT, Gemini, DeepSeek, Claude, and local Ollama models, as an MCP server | `npm install brainstorm-mcp` | [GitHub](https://github.com/spranab/brainstorm-mcp) |
+| [saga-mcp](https://github.com/spranab/saga-mcp) | SQLite-backed project tracker for AI agents — epics, tasks, subtasks, dependencies, 41 MCP tools | `npm install saga-mcp` | [GitHub](https://github.com/spranab/saga-mcp) |
+| [truenas-mcp](https://github.com/spranab/truenas-mcp) | TrueNAS SCALE management — 278 actions behind one hierarchical MCP tool | `npm install truenas-mcp` | [GitHub](https://github.com/spranab/truenas-mcp) |
+| [swarmcode](https://github.com/spranab/swarmcode) | Real-time cross-machine channel between Claude Code instances — messages, artifacts, status | `npm install swarmcode-mcp` | [GitHub](https://github.com/spranab/swarmcode) |
+| [mcpier](https://github.com/spranab/mcpier) | Self-hosted MCP control plane that keeps API keys off clients | `npm install mcpier` | [GitHub](https://github.com/spranab/mcpier) |
+| [contextcache](https://github.com/spranab/contextcache) | Compiles tool-schema KV cache to disk, reused across users and sessions | `git clone https://github.com/spranab/contextcache.git` | [GitHub](https://github.com/spranab/contextcache) |
+| [icantmarket-mcp](https://github.com/spranab/icantmarket-mcp) | Browse, ask, and review on icantmarket from inside an MCP client | `npm install icantmarket-mcp` | [GitHub](https://github.com/spranab/icantmarket-mcp) |
+| [discord-mcp](https://github.com/spranab/discord-mcp) | Run a Discord server from an AI assistant — 30+ actions behind one hierarchical tool | `npm install @spranab/discord-mcp` | [GitHub](https://github.com/spranab/discord-mcp) |
 
 ## Roadmap
 

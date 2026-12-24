@@ -262,6 +262,9 @@ impl MutationCommitter for LocalSqliteCommitter {
                         log_index: existing.log_index,
                         committed_at: existing.committed_at,
                         applied_at: existing.applied_at,
+                        skipped_not_found: false,
+                        skipped_invalid: false,
+                        skipped_invalid_message: None,
                     });
                 } else {
                     return Err(CommitError::OpIdCollision {
@@ -372,6 +375,9 @@ impl MutationCommitter for LocalSqliteCommitter {
                 log_index: next_index,
                 committed_at: micros_to_systime(now_micros),
                 applied_at: applied_micros.map(micros_to_systime),
+                skipped_not_found: false,
+                skipped_invalid: false,
+                skipped_invalid_message: None,
             })
         })
         .await

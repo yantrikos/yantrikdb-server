@@ -169,6 +169,17 @@ pub enum MemoryMutation {
         valence: Option<f64>,
         certainty: Option<f64>,
         metadata_patch: Option<serde_json::Value>,
+        /// Why the correction was made. The engine's `correct` requires
+        /// a non-empty reason (the audit trail is load-bearing), so the
+        /// mutation has to carry one from the HTTP handler to the
+        /// applier (issue #82).
+        ///
+        /// Wire 1.2+. `None` for v1.0 / v1.1 payloads — the field is
+        /// skipped on serialize when absent so the pinned v1.0 wire
+        /// format stays byte-identical, and the applier substitutes a
+        /// stable default reason when replaying a legacy payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 
     /// Mark a memory as forgotten. Logically not-recallable; physical
@@ -444,6 +455,7 @@ mod tests {
                 valence: None,
                 certainty: None,
                 metadata_patch: None,
+                reason: None,
             },
             MemoryMutation::TombstoneMemory {
                 rid: "x".into(),

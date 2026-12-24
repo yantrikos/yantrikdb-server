@@ -33,7 +33,7 @@ expose. See RFC 032.
 | **procedure** | **read-only over HTTP** | read: `POST /v1/procedures/surface` · deferred: `POST /v1/procedures` (learn), `POST /v1/procedures/{rid}/reinforce` |
 | **conversation** | **node-local** | read: `GET /v1/conversation/{ns}/recent` · node-local writes: `POST`/`DELETE /v1/conversation/{ns}` |
 | **trigger** | **node-local** | reads: `GET /v1/triggers`, `GET /v1/triggers/history` · node-local: `POST /v1/triggers/{id}/{acknowledge\|deliver\|act\|dismiss}`, `POST /v1/triggers/prune` |
-| **correct** (#82) | **deferred (501)** | `POST /v1/correct` — maps to `UpdateMemoryPatch`, not yet wired in the applier |
+| **correct** (#82) | **wired, single-node only** | `POST /v1/correct` — maps to `UpdateMemoryPatch`, applied via engine `correct`; in cluster mode (YRP or Raft) it returns 501 until the engine's deterministic correction command lands (next engine minor; it did not make 0.30.0); unknown or forgotten rid → 404 before commit; a not-found at apply time is a recorded skip, not a fault; `new_text` without an embedder on the node → 400 before commit; an invalid `fact_key` in `metadata_merge` → 400 before commit; engine validation rejections (provenance / `confidence_basis`) → 400, and those still commit a log entry as a recorded skip; `certainty` rejected (400) until the engine grows a certainty path |
 
 ## Node-local families — the semantic
 
@@ -47,8 +47,13 @@ expose. See RFC 032.
 
 ## Deferred writes — the path forward
 
-`task`, `category`, `procedure.learn`, and `correct` become fully cluster-correct
+`task`, `category`, and `procedure.learn` become fully cluster-correct
 over HTTP once they have replicated mutation grammar (new `MemoryMutation`
 variants + follower apply paths). Until then they return `501` with
-`deferred: true` rather than silently diverging. Tracked as the RFC 032
-follow-up.
+`deferred: true` rather than silently diverging. `correct` got its grammar
+and apply path with the #82 wiring (`UpdateMemoryPatch.reason`, wire 1.2+),
+so it is fully wired on a single node — but a correction is not yet
+deterministic across replicas (each apply mints a fresh revision id and
+timestamp), so in cluster mode it returns the same `501` until the engine's
+deterministic correction command lands (next engine minor; it did not make
+0.30.0). Tracked as the RFC 032 follow-up.

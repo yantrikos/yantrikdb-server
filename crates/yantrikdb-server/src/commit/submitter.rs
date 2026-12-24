@@ -91,7 +91,12 @@ pub trait Submitter: Send + Sync {
 /// 3. Return the receipt unchanged.
 ///
 /// The Applier's `AlreadyApplied` is treated as success — replay
-/// during startup or snapshot-install is normal.
+/// during startup or snapshot-install is normal. A deterministic
+/// not-found (`SkippedNotFound`) is also success at the commit layer:
+/// the entry is durable and permanently inapplicable, so it is recorded
+/// on the receipt instead of becoming a retryable 503. A deterministic
+/// validation rejection (`SkippedInvalid`) rides the same posture, with
+/// the engine's message on the receipt so the handler can answer 400.
 pub struct LocalSqliteSubmitter {
     committer: Arc<LocalSqliteCommitter>,
     applier: Arc<dyn Applier>,
@@ -118,7 +123,7 @@ impl Submitter for LocalSqliteSubmitter {
         opts: CommitOptions,
     ) -> Result<CommitReceipt, CommitError> {
         let wait_for_apply = opts.wait_for_apply;
-        let receipt = self
+        let mut receipt = self
             .committer
             .commit(tenant_id, mutation.clone(), opts)
             .await?;
@@ -129,7 +134,9 @@ impl Submitter for LocalSqliteSubmitter {
                 .apply(tenant_id, receipt.log_index, &mutation)
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    crate::metrics::record_commit_apply_outcome("applied");
+                }
                 // PR 6.1 scope: LocalApplier returns NotYetWired for
                 // every variant because real engine wiring is PR 6.4.
                 // Tolerate that here so existing handlers can be
@@ -138,6 +145,62 @@ impl Submitter for LocalSqliteSubmitter {
                 // Replay during boot/snapshot is normal — caller MAY
                 // treat as success per the Applier contract.
                 Err(e) if e.is_idempotent_ok() => {}
+                Err(ApplyError::SkippedInvalid { message }) => {
+                    // Deterministic validation rejection (the engine's
+                    // provenance gate refused the request itself): same
+                    // recorded, non-fatal posture as not-found, but the
+                    // receipt must carry it separately — the correction
+                    // did not happen because the REQUEST was invalid, so
+                    // the handler answers 400 with the engine's message,
+                    // not a success-shaped 200.
+                    //
+                    // The skip IS the durable trace in single-node mode:
+                    // the commit-log row is stamped applied_at at commit
+                    // time, so history reads it as an applied mutation.
+                    // Leave a log line and an outcome counter here so
+                    // the skip is observable without reading the log.
+                    tracing::warn!(
+                        tenant_id = tenant_id.0,
+                        log_index = receipt.log_index,
+                        outcome = "skipped_invalid",
+                        message = %message,
+                        "commit-log entry skipped at apply: deterministic validation rejection"
+                    );
+                    crate::metrics::record_commit_apply_outcome("skipped_invalid");
+                    receipt.skipped_invalid = true;
+                    receipt.skipped_invalid_message = Some(message);
+                }
+                // Deterministic not-found (target absent, or forgotten
+                // between commit and apply): the committed log entry is a
+                // recorded, permanent no-op — never a 503 for the client
+                // and never a fault. Advance past it, and tell the caller
+                // so a client-visible response can distinguish it from a
+                // real apply. Same observability rule as the invalid
+                // skip above: warn + outcome counter, because the log
+                // row itself reads as applied.
+                Err(ApplyError::SkippedNotFound { message }) => {
+                    tracing::warn!(
+                        tenant_id = tenant_id.0,
+                        log_index = receipt.log_index,
+                        outcome = "skipped_not_found",
+                        message = %message,
+                        "commit-log entry skipped at apply: target not found"
+                    );
+                    crate::metrics::record_commit_apply_outcome("skipped_not_found");
+                    receipt.skipped_not_found = true;
+                }
+                Err(e) if e.is_non_fatal_skip() => {
+                    // Any future non-fatal skip variant: same recorded
+                    // posture as the explicit arms above.
+                    tracing::warn!(
+                        tenant_id = tenant_id.0,
+                        log_index = receipt.log_index,
+                        outcome = e.metric_label(),
+                        "commit-log entry skipped at apply: non-fatal skip"
+                    );
+                    crate::metrics::record_commit_apply_outcome(e.metric_label());
+                    receipt.skipped_not_found = true;
+                }
                 Err(e) => {
                     return Err(CommitError::StorageFailure {
                         message: format!("apply failed for log_index {}: {e}", receipt.log_index),

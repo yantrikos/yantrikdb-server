@@ -164,8 +164,10 @@ impl WorkerRegistry {
             let token = cancel.clone();
             let name = db_name.clone();
             let pause_threshold = self.config.enrichment_pause_threshold;
+            let consolidate = self.config.consolidate;
             handles.push(tokio::spawn(async move {
-                consolidation_loop(engine, interval, token, name, pause_threshold).await;
+                consolidation_loop(engine, interval, token, name, pause_threshold, consolidate)
+                    .await;
             }));
             consolidation_started = true;
         }
@@ -359,6 +361,7 @@ async fn consolidation_loop(
     cancel: CancellationToken,
     db_name: String,
     pause_threshold: Option<u64>,
+    consolidate: bool,
 ) {
     // Initial delay — don't run immediately on startup
     tokio::select! {
@@ -413,7 +416,7 @@ async fn consolidation_loop(
                 }
 
                 let config = ThinkConfig {
-                    run_consolidation: true,
+                    run_consolidation: consolidate,
                     run_conflict_scan: true,
                     run_pattern_mining: false,
                     run_personality: false,
@@ -766,6 +769,9 @@ pub fn maintenance_cycle_config(m: &MaintenanceSection) -> MaintenanceCycleConfi
         // caller to decide, which is the field working as intended.
         dry_run: false,
         run_think: true,
+        // Merging, when `[background] consolidate` allows it, is the
+        // consolidation worker's job alone.
+        run_consolidation: false,
         burn_down_conflicts: true,
         prune_triggers: true,
         max_pending_triggers: m.max_pending_triggers,
@@ -969,6 +975,7 @@ mod tests {
         assert!(cfg.recalibrate_importance);
         assert!(cfg.backfill_entities);
         assert!(cfg.auto_relate);
+        assert!(!cfg.run_consolidation);
         // Heavy passes opt-in — off by default so a routine cycle stays cheap.
         assert!(!cfg.split_oversized);
         assert!(!cfg.repair_artifacts);

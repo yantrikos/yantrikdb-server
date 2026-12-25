@@ -9,7 +9,7 @@ A cognitive memory database server with native wire protocol, HTTP gateway, buil
 YantrikDB is the **memory subsystem for AI agents**. Not a vector store, not a key-value database — it's a cognitive memory database that:
 
 - **Decays** — memories fade unless reinforced (exponential half-life)
-- **Consolidates** — similar memories auto-merge into stronger ones
+- **Consolidates** — similar memories merge into one when you ask for it
 - **Conflicts** — contradictions are detected and surfaced for resolution
 - **Sessions** — conversation context is first-class
 - **Explains** — recall tells you *why* each result was returned
@@ -203,7 +203,8 @@ strategy = "builtin"    # or "auto" (Docker image default since v0.21.0) or "cli
 dim = 384               # all-MiniLM-L6-v2 dimension; "auto" decides the embedder (and dim) from the data volume instead
 
 [background]
-consolidation_interval_minutes = 30
+consolidation_interval_minutes = 30   # conflict scan and triggers
+consolidate = false                   # true: also merge similar memories
 decay_sweep_interval_minutes = 60
 
 [limits]
@@ -251,7 +252,7 @@ All endpoints require `Authorization: Bearer <token>`.
 | POST   | `/v1/recall` | Semantic search |
 | POST   | `/v1/forget` | Tombstone a memory |
 | POST   | `/v1/relate` | Create graph edge |
-| POST   | `/v1/think` | Run consolidation/conflict scan |
+| POST   | `/v1/think` | Run the conflict scan and triggers; `run_consolidation: true` also merges similar memories |
 | GET    | `/v1/conflicts` | List open conflicts |
 | POST   | `/v1/conflicts/{id}/resolve` | Resolve a conflict |
 | GET    | `/v1/personality` | Derived personality traits |

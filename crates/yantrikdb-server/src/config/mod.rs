@@ -222,7 +222,14 @@ pub enum EmbeddingStrategy {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct BackgroundSection {
+    /// How often the worker runs `think()` (conflict scan and triggers, plus
+    /// merging if `consolidate` is set). 0 turns the worker off. The name is
+    /// older than the switch below.
     pub consolidation_interval_minutes: u64,
+    /// Whether that worker also merges similar memories into one. Default
+    /// `false`: a merge joins the texts, takes the originals out of recall,
+    /// and from engine 0.31 forgetting the result erases them for good.
+    pub consolidate: bool,
     pub decay_sweep_interval_minutes: u64,
     /// RFC 010 PR-6.4: pause consolidation/conflict-scan/pattern-mining
     /// enrichment work when the engine reports `count_pending_ops()`
@@ -520,6 +527,7 @@ impl Default for BackgroundSection {
     fn default() -> Self {
         Self {
             consolidation_interval_minutes: 30,
+            consolidate: false,
             decay_sweep_interval_minutes: 60,
             enrichment_pause_threshold: None, // auto-scale from engine.delta_max()
         }

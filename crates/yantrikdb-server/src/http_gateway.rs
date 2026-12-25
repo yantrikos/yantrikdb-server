@@ -2312,7 +2312,7 @@ fn think_command_from_body(body: &Value) -> Command {
         run_consolidation: body
             .get("run_consolidation")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true),
+            .unwrap_or(false),
         run_conflict_scan: get_bool_aliased("run_conflict_scan", "run_conflicts", true),
         run_pattern_mining: get_bool_aliased("run_pattern_mining", "run_patterns", false),
         run_personality: body
@@ -5237,8 +5237,10 @@ async fn skill_define(
                 })));
             }
             "update" => {
-                // Tombstone the existing rid; new write below proceeds.
-                let _ = engine.forget(&existing_rid);
+                // Tombstone the existing rid; new write below proceeds. Its
+                // text stays: a replaced version is history, not something
+                // the caller asked to erase.
+                let _ = engine.forget_keep_text(&existing_rid, None);
             }
             other => {
                 return Err(app_error(
@@ -9744,6 +9746,7 @@ mod handoff_1b_regressions {
         }));
         match cmd {
             Command::Think {
+                run_consolidation,
                 run_conflict_scan,
                 run_pattern_mining,
                 consolidation_time_window_days,
@@ -9751,6 +9754,7 @@ mod handoff_1b_regressions {
                 max_triggers,
                 ..
             } => {
+                assert!(!run_consolidation, "merging must be asked for");
                 assert!(!run_conflict_scan, "run_conflicts=false must be honored");
                 assert!(run_pattern_mining, "run_patterns=true must be honored");
                 assert_eq!(consolidation_time_window_days, Some(2.5));

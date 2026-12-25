@@ -59,15 +59,15 @@ db.record("read the SLA doc by Friday", importance=0.4, half_life=86400)  # 1 da
 # 7 days later, recall stops surfacing it unless explicitly queried
 ```
 
-### 2. It consolidates
+### 2. It consolidates, when you ask
 
 ```python
 # 20 similar memories about the same meeting
 for note in meeting_notes:
     db.record(note, namespace="standup-2026-04-12")
 
-db.think()
-# → {"consolidation_count": 5}  # collapsed 20 fragments into 5 canonical memories
+db.think({"run_consolidation": True})  # off by default
+# → {"consolidation_count": 5}  # merged 20 fragments into 5 memories
 ```
 
 ### 3. It detects contradictions
@@ -208,7 +208,7 @@ db = yantrikdb.YantrikDB("memory.db", embedding_dim=384)
 db.set_embedder(SentenceTransformer("all-MiniLM-L6-v2"))
 db.record("Alice leads engineering", importance=0.8)
 db.recall("who leads the team?", top_k=3)
-db.think()  # consolidate, detect conflicts, derive personality
+db.think()  # detect conflicts, evaluate triggers, derive personality
 ```
 
 ---
@@ -341,10 +341,10 @@ Resolution is conversational: the AI asks naturally, not programmatically.
 
 After many conversations, memories pile up. `think()` runs:
 
-1. **Consolidation** — merge similar memories, extract patterns
-2. **Conflict scan** — find contradictions across the knowledge base
-3. **Pattern mining** — cross-domain discovery ("work stress correlates with health entries")
-4. **Trigger evaluation** — proactive insights worth surfacing
+1. **Conflict scan** — find contradictions across the knowledge base
+2. **Trigger evaluation** — proactive insights worth surfacing
+3. **Consolidation**, off by default — merge similar memories. Turn it on per call with `run_consolidation`, or for the background worker with `consolidate = true` under `[background]`
+4. **Pattern mining**, off by default — cross-domain discovery ("work stress correlates with health entries")
 
 ### Proactive Triggers
 

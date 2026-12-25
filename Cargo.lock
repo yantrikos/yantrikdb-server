@@ -4792,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "yantrikdb-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "rmp-serde",
@@ -4805,7 +4805,7 @@ dependencies = [
 
 [[package]]
 name = "yantrikdb-server"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "argon2",

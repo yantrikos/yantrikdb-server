@@ -1,6 +1,6 @@
 [package]
 name = "yantrikdb-server"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2021"
 description = "YantrikDB database server — multi-tenant cognitive memory with wire protocol, HTTP gateway, replication, auto-failover, and at-rest encryption"
 license = "Apache-2.0"
@@ -33,7 +33,7 @@ path = "src/main.rs"
 # + chunked embeddings + recency-wall-down; the EXPLAIN surface (0.13.1) is still
 # unsurfaced. Engine owns no timer thread — host drives run_maintenance_cycle().
 yantrikdb = { version = "0.31.0", git = "https://github.com/yantrikos/yantrikdb.git", rev = "1138027af0637d431d904a0873db466c1ef683b9", features = ["embedder-download"] }
-yantrikdb-protocol = { version = "0.1.0", path = "../yantrikdb-protocol" }
+yantrikdb-protocol = { version = "0.1.2", path = "../yantrikdb-protocol" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

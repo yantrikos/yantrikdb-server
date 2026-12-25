@@ -5,7 +5,7 @@ All notable changes to `yantrikdb-server` are recorded here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.25.0] — 2026-12-25
 
 Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`). See the engine's notes for
 [0.30.0](https://github.com/yantrikos/yantrikdb/releases/tag/v0.30.0) and

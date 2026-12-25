@@ -7,14 +7,39 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`). See the engine's notes for
+[0.30.0](https://github.com/yantrikos/yantrikdb/releases/tag/v0.30.0) and
+[0.31.0](https://github.com/yantrikos/yantrikdb/releases/tag/v0.31.0).
+
+### Upgrading
+
+- **Back up the data directory first. The first open cannot be undone.** Schema v56 → v58. Everything that was
+  forgotten before the upgrade is erased for good, and each tenant file is rewritten once, which needs as much
+  free disk space again as the file.
+- **Do not go back to an older server on the same data.** It opens the store, but what it forgets keeps its text.
+- **Upgrade all nodes of a cluster together.** A node on an older engine only hides what the others erase.
+
 ### Changed
 
+- **`/v1/forget` erases the content for good.** It used to hide the memory and leave its text in the store.
+  Forgetting a merged summary also erases the memories behind it. Replacing a skill keeps the old version's text.
+  Not covered yet: the server's own commit log and the YRP log, which keep a copy of what was written (#126).
+- **Similar memories are no longer merged unless asked.** `/v1/think` and the wire protocol's think request
+  default to `run_consolidation: false`. The background worker still scans for conflicts, but merges only with the
+  new setting `consolidate = true` under `[background]`. The maintenance cycle never merges; with engine 0.29 it
+  always did, also on cluster nodes.
 - **The consolidation worker no longer starts on replicated nodes (#122).** When YRP or Raft replication
   is active, each node holds the same replicated log but not the same local view at the same moment, so
   per-node consolidation merged different record pairs on different nodes and the replicas diverged. The
   worker now stays off for the life of the process on any replicated node, and the server logs once at
   startup that it is off and why. Single-node behaviour is unchanged. Leader-only replicated consolidation
   is a later step, after the engine's deterministic correction command.
+
+### Fixed
+
+- **The server logs again when `RUST_LOG` is not set.** The default filter named the package
+  (`yantrikdb_server`) instead of the binary (`yantrikdb`), so nothing was printed, not even warnings. If you set
+  `RUST_LOG=yantrikdb_server=info` yourself, as the example compose files did, change it to `yantrikdb=info`.
 
 ## [0.24.0] — 2026-12-14
 

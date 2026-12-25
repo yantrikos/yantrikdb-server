@@ -366,7 +366,8 @@ pub struct SessionOkResponse {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ThinkRequest {
-    #[serde(default = "default_true")]
+    /// Merge similar memories. Off unless asked for.
+    #[serde(default)]
     pub run_consolidation: bool,
     #[serde(default = "default_true")]
     pub run_conflict_scan: bool,

@@ -32,7 +32,7 @@ path = "src/main.rs"
 # 0.12.x `recall_as_of` (bitemporal, surfaced via /v1/temporal/as_of in RFC 032)
 # + chunked embeddings + recency-wall-down; the EXPLAIN surface (0.13.1) is still
 # unsurfaced. Engine owns no timer thread — host drives run_maintenance_cycle().
-yantrikdb = { version = "0.29.0", git = "https://github.com/yantrikos/yantrikdb.git", rev = "6bdb2c5577e86a9cec577a8c35596408bd7c8682", features = ["embedder-download"] }
+yantrikdb = { version = "0.31.0", git = "https://github.com/yantrikos/yantrikdb.git", rev = "1138027af0637d431d904a0873db466c1ef683b9", features = ["embedder-download"] }
 yantrikdb-protocol = { version = "0.1.0", path = "../yantrikdb-protocol" }
 
 # Async runtime

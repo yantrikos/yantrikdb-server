@@ -59,15 +59,15 @@ db.record("read the SLA doc by Friday", importance=0.4, half_life=86400)  # 1 da
 # 7 days later, recall stops surfacing it unless explicitly queried
 ```
 
-### 2. It consolidates
+### 2. It consolidates, when you ask
 
 ```python
 # 20 similar memories about the same meeting
 for note in meeting_notes:
     db.record(note, namespace="standup-2026-04-12")
 
-db.think()
-# → {"consolidation_count": 5}  # collapsed 20 fragments into 5 canonical memories
+db.think({"run_consolidation": True})  # off by default
+# → {"consolidation_count": 5}  # merged 20 fragments into 5 memories
 ```
 
 ### 3. It detects contradictions
@@ -208,7 +208,7 @@ db = yantrikdb.YantrikDB("memory.db", embedding_dim=384)
 db.set_embedder(SentenceTransformer("all-MiniLM-L6-v2"))
 db.record("Alice leads engineering", importance=0.8)
 db.recall("who leads the team?", top_k=3)
-db.think()  # consolidate, detect conflicts, derive personality
+db.think()  # detect conflicts, evaluate triggers, derive personality
 ```
 
 ---
@@ -232,7 +232,7 @@ That's the newest throughput data checked into the repo — it hasn't been re-ru
 
 **v0.24.0** — in production use. The embeddable engine has been used in production by the YantrikOS ecosystem since early 2026; the network server runs live on a multi-node Proxmox cluster with multiple tenants.
 
-Since the early alpha line, the server has moved from a raft-lite prototype to **openraft-based HA clustering** (2-voter + 1-witness), added **mounted read-only memory packs** (`/v1/packs`, `/v1/pack-context`), reached **HTTP route parity** with the embedded engine (RFC 032), and picked up the engine's **claim grounding + temporal validity windows** on recalled claims and its more precise entity/relation extraction. As of v0.20.0 it also ships **Studio**, a built-in admin console at `/admin` (dashboard, memory browser, query console, conflict review, and cluster ops), embedded in the binary with no separate install. Since v0.20.0, the Docker image's default embedder strategy became `auto` (v0.21.0) — a fresh data volume gets `potion-base-8M`, an existing one keeps whatever embedder it was built with. The engine pin has since moved to **v0.29.0** (v0.24.0), crossing two schema migrations applied automatically the first time a tenant database is opened: v54→v55 (v0.22.0, a nullable `consolidation_members.prior_importance` column) and v55→v56 (v0.24.0, a nullable `memories.fact_key` column and its index). v0.23.0 also brought `cargo audit` to zero open advisories. Operational hardening from the original hardening sprint — `parking_lot` mutexes with runtime deadlock detection, per-handler Prometheus metrics, chaos-tested failover, per-tenant quotas — remains in place and has kept pace release-to-release.
+Since the early alpha line, the server has moved from a raft-lite prototype to **openraft-based HA clustering** (2-voter + 1-witness), added **mounted read-only memory packs** (`/v1/packs`, `/v1/pack-context`), reached **HTTP route parity** with the embedded engine (RFC 032), and picked up the engine's **claim grounding + temporal validity windows** on recalled claims and its more precise entity/relation extraction. As of v0.20.0 it also ships **Studio**, a built-in admin console at `/admin` (dashboard, memory browser, query console, conflict review, and cluster ops), embedded in the binary with no separate install. Since v0.20.0, the Docker image's default embedder strategy became `auto` (v0.21.0) — a fresh data volume gets `potion-base-8M`, an existing one keeps whatever embedder it was built with. The engine pin has since moved to **v0.31.0**, crossing schema migrations applied automatically the first time a tenant database is opened: v54→v55 (v0.22.0, a nullable `consolidation_members.prior_importance` column), v55→v56 (v0.24.0, a nullable `memories.fact_key` column and its index), and v56→v58 (next release: forgotten memories are erased for good, which cannot be undone, so back up first). v0.23.0 also brought `cargo audit` to zero open advisories. Operational hardening from the original hardening sprint — `parking_lot` mutexes with runtime deadlock detection, per-handler Prometheus metrics, chaos-tested failover, per-tenant quotas — remains in place and has kept pace release-to-release.
 
 Full per-release detail, including engine-pin changes and test-suite results for each version, is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -341,10 +341,10 @@ Resolution is conversational: the AI asks naturally, not programmatically.
 
 After many conversations, memories pile up. `think()` runs:
 
-1. **Consolidation** — merge similar memories, extract patterns
-2. **Conflict scan** — find contradictions across the knowledge base
-3. **Pattern mining** — cross-domain discovery ("work stress correlates with health entries")
-4. **Trigger evaluation** — proactive insights worth surfacing
+1. **Conflict scan** — find contradictions across the knowledge base
+2. **Trigger evaluation** — proactive insights worth surfacing
+3. **Consolidation**, off by default — merge similar memories. Turn it on per call with `run_consolidation`, or for the background worker with `consolidate = true` under `[background]`
+4. **Pattern mining**, off by default — cross-domain discovery ("work stress correlates with health entries")
 
 ### Proactive Triggers
 

@@ -56,6 +56,35 @@ impl YrpOp {
     }
 }
 
+/// The same op without the memory's content, or `None` if there is nothing to
+/// remove. See [`crate::commit::redact`].
+pub fn redact_op(payload: &super::replica::Payload) -> Option<super::replica::Payload> {
+    let super::replica::Payload::Op(bytes) = payload else {
+        return None;
+    };
+    let mut op = YrpOp::decode(bytes).ok()?;
+    let empty = op.mutation.redacted()?;
+    if op.mutation == empty {
+        return None;
+    }
+    op.mutation = empty;
+    op.encode().ok().map(super::replica::Payload::Op)
+}
+
+/// Whether two encoded ops are the same write, where one of them may have
+/// lost its content since.
+pub fn same_op(a: &[u8], b: &[u8]) -> bool {
+    match (YrpOp::decode(a), YrpOp::decode(b)) {
+        (Ok(a), Ok(b)) => {
+            a.tenant_id == b.tenant_id
+                && a.op_id == b.op_id
+                && a.idempotency_key == b.idempotency_key
+                && a.mutation.same_write(&b.mutation)
+        }
+        _ => false,
+    }
+}
+
 /// FNV-1a 64-bit — the stable digest used to derive the protocol-level
 /// claim key (`LogEntry.key: u64`) from string identities. Chosen because
 /// it is trivially portable and has NO platform/process variation (std's

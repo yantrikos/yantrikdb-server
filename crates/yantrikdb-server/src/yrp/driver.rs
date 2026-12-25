@@ -205,6 +205,11 @@ pub enum DriverEvent {
         index: u64,
         entry: LogEntry,
     },
+    /// Empty the log entries of forgotten memories, given by index
+    /// (issue #126, [`crate::commit::redact`]).
+    Redact {
+        indices: Vec<u64>,
+    },
     /// Periodic tick — the owner checks its own election/heartbeat
     /// deadlines (generation-tagged; a stale tick is a no-op).
     Tick,
@@ -469,6 +474,12 @@ impl YrpDriver {
                         self.dispatch_ready();
                     }
                     None
+                }
+                DriverEvent::Redact { indices } => {
+                    let effects =
+                        self.core
+                            .rewrite_applied(&indices, self.applied, super::op::redact_op);
+                    self.execute(effects)
                 }
                 DriverEvent::Tick => self.on_tick(),
                 DriverEvent::Shutdown => return DriverExit::Shutdown,

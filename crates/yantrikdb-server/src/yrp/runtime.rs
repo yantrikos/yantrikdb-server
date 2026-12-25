@@ -132,6 +132,20 @@ pub struct YrpHandle {
     quarantine: std::sync::RwLock<Option<Vec<String>>>,
 }
 
+impl crate::commit::ContentLog for YrpHandle {
+    /// Hands the entries to the driver, which owns the log. Returns 0: how
+    /// many it changes is only known there.
+    fn redact(&self, tenant_id: TenantId, rids: &[String]) -> Result<usize, String> {
+        let indices = self.outcomes.indices_of(tenant_id.0, rids)?;
+        if !indices.is_empty() {
+            self.owner_tx
+                .send(DriverEvent::Redact { indices })
+                .map_err(|_| "YRP driver not running".to_string())?;
+        }
+        Ok(0)
+    }
+}
+
 impl YrpHandle {
     pub fn quarantine_reasons(&self) -> Option<Vec<String>> {
         self.quarantine.read().expect("quarantine lock").clone()

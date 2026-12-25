@@ -105,7 +105,9 @@ impl OutcomeStore {
                  applied_at_unix_micros INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_yrp_outcome_key
-                 ON yrp_outcome (key_hash);",
+                 ON yrp_outcome (key_hash);
+             CREATE INDEX IF NOT EXISTS idx_yrp_outcome_rid
+                 ON yrp_outcome (tenant_id, rid);",
         )
         .map_err(|e| format!("init yrp_apply schema: {e}"))?;
         let applied: i64 = conn
@@ -219,6 +221,24 @@ impl OutcomeStore {
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(|e| format!("row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Log indices of the applied ops on these memories.
+    pub fn indices_of(&self, tenant_id: i64, rids: &[String]) -> Result<Vec<u64>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached("SELECT yrp_index FROM yrp_outcome WHERE tenant_id = ?1 AND rid = ?2")
+            .map_err(|e| format!("prepare outcome indices: {e}"))?;
+        let mut out = Vec::new();
+        for rid in rids {
+            let rows = stmt
+                .query_map(rusqlite::params![tenant_id, rid], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("query outcome indices: {e}"))?;
+            for index in rows {
+                out.push(index.map_err(|e| format!("outcome index: {e}"))? as u64);
+            }
         }
         Ok(out)
     }

@@ -57,6 +57,7 @@ pub struct TestNode {
     peers: Vec<YrpPeer>,
     spec: ClusterSpec,
     server: tokio::task::JoinHandle<()>,
+    redactor: tokio::task::JoinHandle<()>,
 }
 
 /// A killed node's identity — everything needed to restart it.
@@ -79,6 +80,7 @@ impl TestNode {
     pub async fn kill(self) -> DeadNode {
         self.handle.shutdown();
         self.server.abort();
+        self.redactor.abort();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while !self.handle.is_stopped() {
             assert!(
@@ -193,10 +195,13 @@ pub async fn spawn_node(
         Some(SECRET.to_string()),
     ));
 
-    let local: Arc<dyn crate::commit::MutationCommitter> = Arc::new(
+    let forgets = Arc::new(crate::commit::ForgetSignal::default());
+    let committer = Arc::new(
         crate::commit::LocalSqliteCommitter::open(data_dir.join("commit_log.sqlite"))
-            .expect("commit log"),
+            .expect("commit log")
+            .with_observer(forgets.clone()),
     );
+    let local: Arc<dyn crate::commit::MutationCommitter> = committer.clone();
     let resolver = Arc::new(crate::tenant_pool::TenantPoolEngineResolver::new(
         pool.clone(),
         control.clone(),
@@ -221,6 +226,15 @@ pub async fn spawn_node(
         control.clone(),
     )
     .expect("yrp spawn");
+    let redactor = {
+        let pool = pool.clone();
+        crate::commit::LogRedactor::new(
+            vec![committer, handle.clone()],
+            move || pool.loaded(),
+            forgets,
+        )
+        .spawn()
+    };
     let commit_log: Arc<dyn crate::commit::MutationCommitter> =
         Arc::new(YrpCommitter::new(handle.clone(), local));
 
@@ -262,6 +276,7 @@ pub async fn spawn_node(
         peers,
         spec,
         server,
+        redactor,
     };
     // Readiness poll.
     let client = reqwest::Client::new();

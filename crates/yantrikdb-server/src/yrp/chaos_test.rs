@@ -460,3 +460,128 @@ async fn a_quarantined_node_rejoins_a_cluster_with_a_long_log() {
     }
     wait_for_recall(&back, &embedding(19.0 * 3.0), &last).await;
 }
+
+/// Which files of a node contain `word`.
+fn files_with(node: &TestNode, word: &str) -> Vec<String> {
+    fn walk(dir: &std::path::Path, word: &[u8], out: &mut Vec<String>) {
+        for f in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = f.path();
+            if path.is_dir() {
+                walk(&path, word, out);
+            } else if std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(word.len()).any(|w| w == word))
+            {
+                out.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&node.data_dir, word.as_bytes(), &mut out);
+    out
+}
+
+async fn wait_until_gone(node: &TestNode, word: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let left = files_with(node, word);
+        if left.is_empty() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node {} still has {word} in {left:?}",
+            node.node_id
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+async fn forget_until_accepted(nodes: &[&TestNode], rid: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        for n in nodes {
+            let (st, _) = post_json(n, "/v1/forget", &json!({ "rid": rid })).await;
+            if st == reqwest::StatusCode::OK {
+                return;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "forget not taken");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Issue #126: a forgotten memory leaves every file on every node, also on
+/// one that was down when it was forgotten, and the cluster works on.
+async fn forgotten_content_leaves_every_node(spec: ClusterSpec) {
+    let _serial = serial_guard().await;
+    let (mut live, _tmps) = spawn_cluster(3, spec).await;
+    let (e1, e2, e3) = (embedding(3.0), embedding(40.0), embedding(80.0));
+    let all: Vec<&TestNode> = live.iter().collect();
+    let (rid, _) = keyed_write_until_accepted(&all, "f1", "the QUOKKASECRET", &e1).await;
+    let (_, _) = keyed_write_until_accepted(&all, "f2", "the WOMBATKEPT", &e2).await;
+    for n in &all {
+        wait_for_recall(n, &e1, &rid).await;
+        assert!(!files_with(n, "QUOKKASECRET").is_empty());
+    }
+
+    // One node holds the first memory in full and misses what follows.
+    let down = live
+        .iter()
+        .position(|n| !n.handle.is_leader())
+        .expect("a follower");
+    let dead = live.remove(down).kill().await;
+    let up: Vec<&TestNode> = live.iter().collect();
+    let (missed, _) = keyed_write_until_accepted(&up, "f3", "the NUMBATSECRET", &e3).await;
+    forget_until_accepted(&up, &rid).await;
+    forget_until_accepted(&up, &missed).await;
+    for n in &up {
+        wait_until_gone(n, "QUOKKASECRET").await;
+        wait_until_gone(n, "NUMBATSECRET").await;
+        assert!(!files_with(n, "WOMBATKEPT").is_empty());
+    }
+    for i in 0..15 {
+        let text = format!("later write {i}");
+        keyed_write_until_accepted(&up, &format!("l{i}"), &text, &embedding(i as f32)).await;
+    }
+
+    // It gets the second memory only as an emptied entry.
+    let back = dead.restart().await;
+    let e4 = embedding(120.0);
+    let (last, _) = keyed_write_until_accepted(&up, "f4", "the newest memory", &e4).await;
+    wait_for_recall(&back, &e4, &last).await;
+    assert_eq!(files_with(&back, "NUMBATSECRET"), Vec::<String>::new());
+    wait_until_gone(&back, "QUOKKASECRET").await;
+    assert!(back.handle.quarantine_reasons().is_none());
+    let (_, hits) = post_json(
+        &back,
+        "/v1/recall",
+        &json!({ "query": "secret", "query_embedding": e3, "top_k": 30 }),
+    )
+    .await;
+    for h in hits["results"].as_array().unwrap() {
+        assert!(h["rid"] != json!(rid) && h["rid"] != json!(missed), "{h}");
+        assert_ne!(h["text"], json!(""), "an emptied entry became a memory");
+    }
+
+    // A client that never got its answer repeats the write.
+    let with_back: Vec<&TestNode> = up.iter().copied().chain([&back]).collect();
+    assert_dedupes_everywhere(&with_back, "f1", "the QUOKKASECRET", &e1, &rid).await;
+    for n in &with_back {
+        wait_until_gone(n, "QUOKKASECRET").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgotten_content_leaves_every_node_from_the_log() {
+    forgotten_content_leaves_every_node(ClusterSpec::default()).await;
+}
+
+/// The node that was down catches up from the commit log of a peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgotten_content_leaves_every_node_from_backfill() {
+    forgotten_content_leaves_every_node(ClusterSpec {
+        compact_after_entries: 8,
+        leader_retain_entries: 2,
+    })
+    .await;
+}

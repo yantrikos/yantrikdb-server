@@ -1221,7 +1221,9 @@ async fn remember_with_idempotency_yrp(
 
     // Deduped against an earlier committed entry. Distinguish silent-HIT
     // (same text) from conflict (different text) against the ORIGINAL
-    // mutation in the local commit log (materialized at apply).
+    // mutation in the local commit log (materialized at apply). If that
+    // memory was forgotten since, its text is gone and cannot be compared: the
+    // key alone decides, and the retry gets the original rid.
     let original_text = state
         .commit_log
         .read_range(tenant, outcome.tenant_log_index, 1)
@@ -1229,6 +1231,7 @@ async fn remember_with_idempotency_yrp(
         .ok()
         .and_then(|entries| entries.into_iter().next())
         .and_then(|e| match e.mutation {
+            m if m.is_redacted() => Some(text.clone()),
             crate::commit::MemoryMutation::UpsertMemory { text, .. } => Some(text),
             _ => None,
         });

@@ -122,6 +122,15 @@ impl TenantPool {
         self.worker_guards.lock().remove(&db_id);
     }
 
+    /// The engines that are open right now.
+    pub fn loaded(&self) -> Vec<(crate::commit::TenantId, Arc<YantrikDB>)> {
+        self.engines
+            .lock()
+            .iter()
+            .map(|(id, engine)| (crate::commit::TenantId::new(*id), Arc::clone(engine)))
+            .collect()
+    }
+
     /// Number of loaded engines.
     pub fn loaded_count(&self) -> usize {
         self.engines.lock().len()

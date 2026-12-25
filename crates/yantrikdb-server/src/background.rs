@@ -256,8 +256,20 @@ impl WorkerRegistry {
             let name = db_name.clone();
             let mcfg = self.maintenance.clone();
             let gate = self.write_gate.clone();
+            let replicated_log =
+                self.consolidation_suppression == Some(ConsolidationSuppression::Yrp);
             handles.push(tokio::spawn(async move {
-                maintenance_loop(engine, interval, initial_delay, token, name, mcfg, gate).await;
+                maintenance_loop(
+                    engine,
+                    interval,
+                    initial_delay,
+                    token,
+                    name,
+                    mcfg,
+                    gate,
+                    replicated_log,
+                )
+                .await;
             }));
         }
 
@@ -785,6 +797,16 @@ pub fn maintenance_cycle_config(m: &MaintenanceSection) -> MaintenanceCycleConfi
     }
 }
 
+/// Leave out the steps that add or retire memories. They run on the leader's
+/// engine and are not in the replicated log, so after them the leader shows
+/// other memories than its followers, and the next leader others again.
+fn keep_memories_as_replicated(cfg: &mut MaintenanceCycleConfig) {
+    cfg.run_consolidation = false;
+    cfg.burn_down_conflicts = false;
+    cfg.split_oversized = false;
+    cfg.repair_artifacts = false;
+}
+
 /// The sleep cycle (RFC 027 / v0.8.24). Drives `run_maintenance_cycle()` on a
 /// per-tenant timer, gated for cluster safety (write-acceptance) and load
 /// (backpressure). Idempotent: a missed or double-run tick converges.
@@ -797,6 +819,7 @@ async fn maintenance_loop(
     db_name: String,
     cfg: MaintenanceSection,
     write_gate: WriteAcceptanceGate,
+    replicated_log: bool,
 ) {
     // Initial (jittered) delay — let the engine settle and avoid a startup
     // stampede across tenants.
@@ -851,7 +874,10 @@ async fn maintenance_loop(
 
                 let _hold_timer = crate::metrics::LockHoldTimer::start("worker_maintenance");
                 let start = std::time::Instant::now();
-                let engine_cfg = maintenance_cycle_config(&cfg_for_blocking);
+                let mut engine_cfg = maintenance_cycle_config(&cfg_for_blocking);
+                if replicated_log {
+                    keep_memories_as_replicated(&mut engine_cfg);
+                }
                 match db.run_maintenance_cycle(&engine_cfg) {
                     Ok(report) => Some((report, start.elapsed().as_secs_f64() * 1000.0)),
                     Err(e) => {

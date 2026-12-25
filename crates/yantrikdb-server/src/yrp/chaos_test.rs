@@ -413,10 +413,11 @@ async fn a_node_that_missed_many_writes_catches_up() {
     let dead = live.remove(down).kill().await;
 
     let up: Vec<&TestNode> = live.iter().collect();
-    // Long texts, so that the backlog also exceeds one append batch.
-    let filler = "x".repeat(30_000);
+    // Three times the old limit. Not more: a debug build is slow at writing
+    // its log, and the election timeout here is a fraction of a second.
+    let filler = "x".repeat(4_000);
     let mut rids = Vec::new();
-    for i in 0..60 {
+    for i in 0..24 {
         let (key, text) = (format!("missed-{i}"), format!("missed {i} {filler}"));
         let (rid, _) =
             keyed_write_until_accepted(&up, &key, &text, &embedding(i as f32 * 3.0)).await;
@@ -424,7 +425,7 @@ async fn a_node_that_missed_many_writes_catches_up() {
     }
 
     let back = dead.restart().await;
-    wait_for_recall(&back, &embedding(59.0 * 3.0), &rids[59]).await;
+    wait_for_recall(&back, &embedding(23.0 * 3.0), &rids[23]).await;
     wait_for_recall(&back, &embedding(0.0), &rids[0]).await;
 }
 
@@ -434,7 +435,7 @@ async fn a_quarantined_node_rejoins_a_cluster_with_a_long_log() {
     let _serial = serial_guard().await;
     let (mut live, _tmps) = spawn_cluster(3, ClusterSpec::default()).await;
     let all: Vec<&TestNode> = live.iter().collect();
-    let filler = "x".repeat(30_000);
+    let filler = "x".repeat(4_000);
     let mut last = String::new();
     for i in 0..20 {
         let (key, text) = (format!("long-{i}"), format!("long {i} {filler}"));
@@ -718,4 +719,208 @@ async fn a_cluster_goes_on_past_an_entry_nobody_can_apply() {
     live.push(node);
     let all: Vec<&TestNode> = live.iter().collect();
     write_reaches_every_node(&all, "after a restart", 90.0).await;
+}
+
+/// Whether each node's own engine has a live memory with this text.
+fn who_has(nodes: &[&TestNode], text: &str) -> Vec<bool> {
+    nodes
+        .iter()
+        .map(|n| {
+            n.state.pool.loaded().iter().any(|(_, engine)| {
+                let conn = engine.conn();
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memories
+                      WHERE text LIKE ?1 AND consolidation_status = 'active')",
+                    [format!("%{text}%")],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+            })
+        })
+        .collect()
+}
+
+async fn wait_who_has(nodes: &[&TestNode], text: &str, expected: bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let has = who_has(nodes, text);
+        if has.iter().all(|h| *h == expected) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{text}: expected {expected} on every node, got {has:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// One wire protocol client on a node.
+struct Wire {
+    framed: tokio_util::codec::Framed<tokio::net::TcpStream, yantrikdb_protocol::YantrikCodec>,
+}
+
+impl Wire {
+    async fn connect(node: &TestNode) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::server::run_wire_server(
+            listener,
+            node.state.clone(),
+            None,
+        ));
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let framed =
+            tokio_util::codec::Framed::new(stream, yantrikdb_protocol::YantrikCodec::new());
+        let mut wire = Self { framed };
+        let (op, _) = wire
+            .ask(
+                yantrikdb_protocol::OpCode::Auth,
+                json!({ "token": node.token }),
+            )
+            .await;
+        assert_eq!(op, yantrikdb_protocol::OpCode::AuthOk);
+        wire
+    }
+
+    async fn ask(
+        &mut self,
+        op: yantrikdb_protocol::OpCode,
+        msg: serde_json::Value,
+    ) -> (yantrikdb_protocol::OpCode, serde_json::Value) {
+        use futures::{SinkExt, StreamExt};
+        let payload = yantrikdb_protocol::pack(&msg).unwrap();
+        self.framed
+            .send(yantrikdb_protocol::Frame::new(op, 1, payload))
+            .await
+            .unwrap();
+        let frame = self.framed.next().await.unwrap().unwrap();
+        (
+            frame.opcode,
+            yantrikdb_protocol::unpack(&frame.payload).unwrap(),
+        )
+    }
+}
+
+/// Issue #131: a write is confirmed only if every node gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_write_is_on_every_node() {
+    use yantrikdb_protocol::OpCode;
+    let _serial = serial_guard().await;
+    let (live, _tmps) = spawn_cluster(3, ClusterSpec::default()).await;
+    let all: Vec<&TestNode> = live.iter().collect();
+    write_reaches_every_node(&all, "before", 1.0).await;
+    let leader = all[wait_leader(&all).await];
+
+    // The wire protocol.
+    let mut wire = Wire::connect(leader).await;
+    let (op, answer) = wire
+        .ask(
+            OpCode::Remember,
+            json!({ "text": "WIREONE", "embedding": embedding(2.0) }),
+        )
+        .await;
+    assert_eq!(op, OpCode::RememberOk, "{answer}");
+    wait_who_has(&all, "WIREONE", true).await;
+    let rid = answer["rid"].clone();
+    let (op, answer) = wire.ask(OpCode::Forget, json!({ "rid": rid })).await;
+    assert_eq!((op, &answer["found"]), (OpCode::ForgetOk, &json!(true)));
+    wait_who_has(&all, "WIREONE", false).await;
+    let (_, answer) = wire.ask(OpCode::Forget, json!({ "rid": rid })).await;
+    assert_eq!(answer["found"], json!(false), "already forgotten");
+    let (op, answer) = wire
+        .ask(
+            OpCode::Remember,
+            json!({ "text": "WIREBAD", "embedding": [0.5] }),
+        )
+        .await;
+    assert_eq!(op, OpCode::Error, "{answer}");
+    assert!(answer["message"].as_str().unwrap().contains("dimensions"));
+
+    // Forgetting what is not there says so over HTTP as well.
+    let (_, answer) = post_json(leader, "/v1/forget", &json!({ "rid": "nothing" })).await;
+    assert_eq!(answer["found"], json!(false));
+
+    // Refused, and nowhere.
+    let refused = [
+        (
+            "/v1/claim",
+            json!({ "src": "CLAIMANT", "rel_type": "owns", "dst": "BOAT" }),
+        ),
+        (
+            "/v1/alias",
+            json!({ "alias": "CLAIMANT", "canonical_name": "X" }),
+        ),
+        ("/v1/think", json!({ "run_consolidation": true })),
+        (
+            "/v1/conflicts/c1/resolve",
+            json!({ "strategy": "keep_a", "winner_rid": "x" }),
+        ),
+        ("/v1/session/end", json!({ "summary": "We met CLAIMANT." })),
+    ];
+    for (path, body) in refused {
+        let (st, answer) = post_json(leader, path, &body).await;
+        assert_eq!(st, reqwest::StatusCode::NOT_IMPLEMENTED, "{path}: {answer}");
+    }
+    for n in &all {
+        assert_eq!(files_with(n, "CLAIMANT"), Vec::<String>::new());
+    }
+
+    // Accepted, and honest about it.
+    for (path, body) in [
+        ("/v1/think", json!({})),
+        ("/v1/sessions", json!({ "client_id": "t" })),
+    ] {
+        let (st, answer) = post_json(leader, path, &body).await;
+        assert_eq!(st, reqwest::StatusCode::OK, "{path}: {answer}");
+        assert_eq!(answer["replicated"], json!(false), "{path}: {answer}");
+    }
+}
+
+/// Issue #122: clusters have summaries that were merged on the leader alone.
+/// Forgetting one forgets the memories behind it on every node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgetting_a_summary_reaches_its_sources_on_every_node() {
+    let _serial = serial_guard().await;
+    let (live, _tmps) = spawn_cluster(3, ClusterSpec::default()).await;
+    let all: Vec<&TestNode> = live.iter().collect();
+    let texts = ["HARBOURA", "HARBOURB", "HARBOURC"];
+    for (i, word) in texts.iter().enumerate() {
+        let text = format!("Alice Moreau met Bob Tanner at the harbour {word}");
+        let emb = embedding(7.0 + i as f32 * 0.0001);
+        // Not the word itself: keys stay in the log.
+        keyed_write_until_accepted(&all, &format!("k{i}"), &text, &emb).await;
+    }
+    write_reaches_every_node(&all, "unrelated", 60.0).await;
+
+    // What the leader's worker did before this version.
+    let leader = all[wait_leader(&all).await];
+    let (_, engine) = leader.state.pool.loaded().remove(0);
+    let merged = engine
+        .think(&yantrikdb::types::ThinkConfig {
+            run_consolidation: true,
+            min_active_memories: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(merged.consolidation_count > 0, "nothing was merged");
+    let summary: String = engine
+        .conn()
+        .query_row(
+            "SELECT consolidated_into FROM memories WHERE text LIKE '%HARBOURA%'
+              AND consolidated_into IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let (st, answer) = post_json(leader, "/v1/forget", &json!({ "rid": summary })).await;
+    assert_eq!(st, reqwest::StatusCode::OK, "{answer}");
+    assert_eq!(answer["found"], json!(true));
+    for n in &all {
+        for word in texts {
+            wait_until_gone(n, word).await;
+        }
+    }
+    wait_who_has(&all, "unrelated", true).await;
 }

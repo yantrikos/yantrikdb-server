@@ -373,13 +373,32 @@ fn resolve_engine(
 ///
 /// Load shedding: if the inflight count exceeds MAX_INFLIGHT, reject with
 /// 503 immediately instead of queuing. Better to fail fast than pile up.
-async fn execute_cmd(
+///
+/// On a YRP node, a command that writes goes where [`yrp::route`] sends it.
+///
+/// [`yrp::route`]: crate::yrp::route
+pub(crate) async fn execute_cmd(
+    state: &Arc<AppState>,
+    db_id: i64,
     engine: Arc<yantrikdb::YantrikDB>,
     cmd: Command,
-    control: Arc<parking_lot::Mutex<crate::control::ControlDb>>,
-    inflight: &std::sync::atomic::AtomicU32,
 ) -> AppResult {
+    use crate::yrp::route::{mark_node_local, refusal, route, Route};
     use std::sync::atomic::Ordering;
+
+    let mut node_local = false;
+    if state.yrp.is_some() {
+        match route(&cmd) {
+            Route::Replicated => return replicate_cmd(state, db_id, &engine, cmd).await,
+            Route::Refused(what) => {
+                return Err(app_error(StatusCode::NOT_IMPLEMENTED, refusal(what)))
+            }
+            Route::NodeLocal => node_local = true,
+            Route::Read => {}
+        }
+    }
+    let control = state.control.clone();
+    let inflight = &state.inflight;
 
     // Load shed: reject if too many ops in flight.
     //
@@ -451,6 +470,7 @@ async fn execute_cmd(
     // fetch_sub that leaked under future cancellation.
     let result = result?;
     match result {
+        Ok(CommandResult::Json(v)) if node_local => Ok(Json(mark_node_local(v))),
         Ok(CommandResult::Json(v)) => Ok(Json(v)),
         Ok(CommandResult::RecallResults { results, total }) => {
             Ok(Json(json!({ "results": results, "total": total })))
@@ -458,6 +478,294 @@ async fn execute_cmd(
         Ok(CommandResult::Pong) => Ok(Json(json!({ "status": "ok" }))),
         Err(e) => Err(app_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
+}
+
+/// Run a command that has a mutation through the replicated log. The answers
+/// have the fields the same command gives on a single node.
+async fn replicate_cmd(
+    state: &Arc<AppState>,
+    db_id: i64,
+    engine: &EngineHandle,
+    cmd: Command,
+) -> AppResult {
+    let mutation = match cmd {
+        Command::Remember {
+            text,
+            memory_type,
+            importance,
+            valence,
+            half_life,
+            metadata,
+            namespace,
+            certainty,
+            domain,
+            source,
+            emotional_state,
+            embedding,
+        } => {
+            let memory = crate::command::RememberInput {
+                text,
+                memory_type,
+                importance,
+                valence,
+                half_life,
+                metadata,
+                namespace,
+                certainty,
+                domain,
+                source,
+                emotional_state,
+                embedding,
+                created_at: None,
+            };
+            let (rids, log_index) = commit_memories(state, db_id, engine, vec![memory]).await?;
+            return Ok(Json(json!({ "rid": rids[0], "log_index": log_index })));
+        }
+        Command::RememberBatch { memories } => {
+            let (rids, log_index) = commit_memories(state, db_id, engine, memories).await?;
+            return Ok(Json(json!({ "rids": rids, "log_index": log_index })));
+        }
+        Command::Forget { rid } => {
+            return forget_through_log(state, db_id, engine, rid, String::new(), None).await
+        }
+        Command::Relate {
+            entity,
+            target,
+            relationship,
+            weight,
+        } => crate::commit::MemoryMutation::UpsertEntityEdge {
+            edge_id: uuid7::uuid7().to_string(),
+            src: entity,
+            dst: target,
+            rel_type: relationship,
+            weight,
+            namespace: String::new(),
+        },
+        other => {
+            return Err(app_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("no mutation for {other:?}"),
+            ))
+        }
+    };
+    let crate::commit::MemoryMutation::UpsertEntityEdge { edge_id, .. } = &mutation else {
+        unreachable!("the other arms returned");
+    };
+    let edge_id = edge_id.clone();
+    let receipt = state
+        .commit_log
+        .commit(
+            crate::commit::TenantId::new(db_id),
+            mutation,
+            crate::commit::CommitOptions::default(),
+        )
+        .await
+        .map_err(commit_error_to_app_error)?;
+    Ok(Json(
+        json!({ "edge_id": edge_id, "log_index": receipt.log_index }),
+    ))
+}
+
+/// Write memories that did not come in through `/v1/remember`: check, embed
+/// and commit them. Returns their rids and the last log index.
+async fn commit_memories(
+    state: &Arc<AppState>,
+    db_id: i64,
+    engine: &EngineHandle,
+    mut memories: Vec<crate::command::RememberInput>,
+) -> Result<(Vec<String>, u64), AppError> {
+    check_memory_quota(state, db_id, engine, memories.len())?;
+    // All of them before any is written.
+    for m in &mut memories {
+        gate_provenance_source_metadata(engine, &m.source, &m.metadata).map_err(|reason| {
+            app_error(
+                StatusCode::BAD_REQUEST,
+                format!("provenance_inconsistent: {reason}"),
+            )
+        })?;
+        m.embedding = resolve_embedding(state, &m.text, m.embedding.take()).await?;
+    }
+    commit_embedded(state, db_id, engine, memories).await
+}
+
+/// Commit memories that carry their vectors. Returns their rids and the last
+/// log index.
+async fn commit_embedded(
+    state: &Arc<AppState>,
+    db_id: i64,
+    engine: &EngineHandle,
+    memories: Vec<crate::command::RememberInput>,
+) -> Result<(Vec<String>, u64), AppError> {
+    // RFC 010 PR-6.4: route every batch entry through commit_log. Each
+    // entry gets its own (rid, op_id, log_index). On cluster mode this
+    // is N round-trips through openraft; on single-node it's N inline
+    // applier dispatches. Both paths preserve byte-determinism across
+    // replicas.
+    let now_micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0);
+    let mut rids = Vec::with_capacity(memories.len());
+    let mut last_log_index: u64 = 0;
+    // A vector that does not fit is refused before anything is written, so
+    // that it does not leave half a batch behind.
+    let dim = engine.embedding_dim();
+    for (i, m) in memories.iter().enumerate() {
+        if let Some(v) = &m.embedding {
+            if v.len() != dim {
+                return Err(commit_error_to_app_error(
+                    crate::commit::CommitError::Invalid {
+                        message: format!(
+                            "memory {i}: the embedding has {} dimensions, this database uses {dim}",
+                            v.len()
+                        ),
+                    },
+                ));
+            }
+        }
+    }
+    for m in memories {
+        let rid = uuid7::uuid7().to_string();
+        // Handoff 1b fix 4: per-item caller-supplied event time (epoch
+        // seconds → micros) wins over the server stamp.
+        let created_at_unix_micros = m
+            .created_at
+            .map(|secs| (secs * 1_000_000.0) as i64)
+            .unwrap_or(now_micros);
+        let mutation = crate::commit::MemoryMutation::UpsertMemory {
+            rid: rid.clone(),
+            text: m.text,
+            memory_type: m.memory_type,
+            importance: m.importance,
+            valence: m.valence,
+            half_life: m.half_life,
+            metadata: m.metadata,
+            namespace: m.namespace,
+            certainty: m.certainty,
+            domain: m.domain,
+            source: m.source,
+            emotional_state: m.emotional_state,
+            embedding: m.embedding,
+            extracted_entities: vec![],
+            created_at_unix_micros: Some(created_at_unix_micros),
+            embedding_model: Some("default".into()),
+        };
+        let receipt = state
+            .commit_log
+            .commit(
+                crate::commit::TenantId::new(db_id),
+                mutation,
+                crate::commit::CommitOptions::default(),
+            )
+            .await
+            .map_err(commit_error_to_app_error)?;
+        rids.push(rid);
+        last_log_index = receipt.log_index;
+    }
+    Ok((rids, last_log_index))
+}
+
+/// What a forget is about to hit on this node.
+struct ForgetTarget {
+    /// Whether there is something to forget.
+    found: bool,
+    /// The namespace the memory is in, for followers that do not have it.
+    namespace: Option<String>,
+    /// The memories behind it, if it is a merged summary.
+    sources: Vec<String>,
+}
+
+fn forget_target(engine: &yantrikdb::YantrikDB, rid: &str) -> rusqlite::Result<ForgetTarget> {
+    use rusqlite::OptionalExtension;
+    let conn = engine.conn();
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT consolidation_status, namespace FROM memories WHERE rid = ?1",
+            [rid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    // Those the summary still stands for, and those already erased with it: a
+    // repeated forget has to reach them again if the first one was cut short.
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE behind(rid) AS (
+             SELECT ?1
+             UNION
+             SELECT c.source_rid
+             FROM behind b
+             JOIN consolidation_members c ON c.consolidation_rid = b.rid
+             JOIN memories m ON m.rid = c.source_rid
+             WHERE m.consolidated_into = b.rid OR m.erased_at IS NOT NULL
+         )
+         SELECT rid FROM behind WHERE rid != ?1",
+    )?;
+    let sources = stmt
+        .query_map([rid], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ForgetTarget {
+        found: matches!(&row, Some((status, _)) if status != "tombstoned"),
+        namespace: row.map(|(_, namespace)| namespace),
+        sources,
+    })
+}
+
+/// Forget a memory through the commit log.
+///
+/// Summaries were merged on one node and never replicated. Forgetting one
+/// erases the memories behind it here; the other nodes know only those, and
+/// have to be told each of them. The summary goes first: if this is cut short,
+/// the caller gets an error and the same call finds the rest again.
+async fn forget_through_log(
+    state: &Arc<AppState>,
+    db_id: i64,
+    engine: &EngineHandle,
+    rid: String,
+    namespace: String,
+    reason: Option<String>,
+) -> AppResult {
+    let target = {
+        let (engine, rid) = (Arc::clone(engine), rid.clone());
+        tokio::task::spawn_blocking(move || forget_target(&engine, &rid))
+            .await
+            .map_err(|e| app_error(StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
+            .map_err(|e| app_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    let namespace = if namespace.is_empty() {
+        target.namespace.unwrap_or_default()
+    } else {
+        namespace
+    };
+    let mut rids = vec![rid.clone()];
+    if state.yrp.is_some() {
+        rids.extend(target.sources);
+    }
+    let mut log_index = 0;
+    for rid in rids {
+        let mutation = crate::commit::MemoryMutation::TombstoneMemory {
+            rid,
+            reason: reason.clone(),
+            requested_at_unix_micros: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as i64)
+                .unwrap_or(0),
+            namespace: namespace.clone(),
+        };
+        log_index = state
+            .commit_log
+            .commit(
+                crate::commit::TenantId::new(db_id),
+                mutation,
+                crate::commit::CommitOptions::default(),
+            )
+            .await
+            .map_err(commit_error_to_app_error)?
+            .log_index;
+    }
+    Ok(Json(json!({
+        "rid": rid,
+        "found": target.found,
+        "log_index": log_index,
+    })))
 }
 
 // ── Route handlers ──────────────────────────────────────────────
@@ -1832,56 +2140,7 @@ async fn remember_batch(
         })?;
     }
 
-    // RFC 010 PR-6.4: route every batch entry through commit_log. Each
-    // entry gets its own (rid, op_id, log_index). On cluster mode this
-    // is N round-trips through openraft; on single-node it's N inline
-    // applier dispatches. Both paths preserve byte-determinism across
-    // replicas.
-    let now_micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0);
-    let mut rids = Vec::with_capacity(memories.len());
-    let mut last_log_index: u64 = 0;
-    for m in memories {
-        let rid = uuid7::uuid7().to_string();
-        // Handoff 1b fix 4: per-item caller-supplied event time (epoch
-        // seconds → micros) wins over the server stamp.
-        let created_at_unix_micros = m
-            .created_at
-            .map(|secs| (secs * 1_000_000.0) as i64)
-            .unwrap_or(now_micros);
-        let mutation = crate::commit::MemoryMutation::UpsertMemory {
-            rid: rid.clone(),
-            text: m.text,
-            memory_type: m.memory_type,
-            importance: m.importance,
-            valence: m.valence,
-            half_life: m.half_life,
-            metadata: m.metadata,
-            namespace: m.namespace,
-            certainty: m.certainty,
-            domain: m.domain,
-            source: m.source,
-            emotional_state: m.emotional_state,
-            embedding: m.embedding,
-            extracted_entities: vec![],
-            created_at_unix_micros: Some(created_at_unix_micros),
-            embedding_model: Some("default".into()),
-        };
-        let receipt = state
-            .commit_log
-            .commit(
-                crate::commit::TenantId::new(db_id),
-                mutation,
-                crate::commit::CommitOptions::default(),
-            )
-            .await
-            .map_err(commit_error_to_app_error)?;
-        rids.push(rid);
-        last_log_index = receipt.log_index;
-    }
-    let _ = engine; // engine handle held only for the quota check above
+    let (rids, last_log_index) = commit_embedded(&state, db_id, &engine, memories).await?;
     let count = rids.len();
     Ok(Json(json!({
         "rids": rids,
@@ -1952,7 +2211,7 @@ async fn recall(
         }
     };
 
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2007,7 +2266,7 @@ async fn recall(
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     };
-    let mut resp = execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await?;
+    let mut resp = execute_cmd(&state, db_id, engine, cmd).await?;
     annotate_fts5_fallback(&mut resp);
     Ok(resp)
 }
@@ -2059,7 +2318,7 @@ async fn forget(
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("forget");
     check_writable(&state)?;
-    let (db_id, _engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2076,37 +2335,12 @@ async fn forget(
         .get("reason")
         .and_then(|v| v.as_str())
         .map(String::from);
-    let now_micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0);
 
     // RFC 010 PR-6.4: route TombstoneMemory through commit_log so the
-    // mutation replicates to followers via openraft (cluster) or applies
-    // inline via LocalSqliteSubmitter (single-node). Engine state is
-    // updated by the applier dispatch (engine.tombstone_with_rid).
-    let mutation = crate::commit::MemoryMutation::TombstoneMemory {
-        rid: rid.clone(),
-        reason,
-        requested_at_unix_micros: now_micros,
-        namespace,
-    };
-
-    let receipt = state
-        .commit_log
-        .commit(
-            crate::commit::TenantId::new(db_id),
-            mutation,
-            crate::commit::CommitOptions::default(),
-        )
-        .await
-        .map_err(commit_error_to_app_error)?;
-
-    Ok(Json(json!({
-        "rid": rid,
-        "found": true,
-        "log_index": receipt.log_index,
-    })))
+    // mutation replicates to followers (cluster) or applies inline via
+    // LocalSqliteSubmitter (single-node). Engine state is updated by the
+    // applier dispatch (engine.tombstone_with_rid).
+    forget_through_log(&state, db_id, &engine, rid, namespace, reason).await
 }
 
 async fn relate(
@@ -2184,7 +2418,7 @@ async fn ingest_claim(
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("ingest_claim");
     check_writable(&state)?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2242,7 +2476,7 @@ async fn ingest_claim(
             .map(|v| v as i32),
         weight: body.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0),
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn add_alias(
@@ -2252,7 +2486,7 @@ async fn add_alias(
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("add_alias");
     check_writable(&state)?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2276,7 +2510,7 @@ async fn add_alias(
             .unwrap_or("explicit")
             .into(),
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn get_claims(
@@ -2285,7 +2519,7 @@ async fn get_claims(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("get_claims");
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2295,10 +2529,10 @@ async fn get_claims(
         .ok_or_else(|| app_error(StatusCode::BAD_REQUEST, "missing 'entity' query parameter"))?;
     let namespace = params.get("namespace").cloned();
     execute_cmd(
+        &state,
+        db_id,
         engine,
         Command::GetClaims { entity, namespace },
-        state.control.clone(),
-        &state.inflight,
     )
     .await
 }
@@ -2355,12 +2589,12 @@ async fn think(
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("think");
     check_writable(&state)?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
     let cmd = think_command_from_body(&body);
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn conflicts(
@@ -2369,7 +2603,7 @@ async fn conflicts(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("conflicts");
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2383,7 +2617,7 @@ async fn conflicts(
             .and_then(|v| v.parse().ok())
             .unwrap_or(50),
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn resolve_conflict(
@@ -2394,7 +2628,7 @@ async fn resolve_conflict(
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("resolve_conflict");
     check_writable(&state)?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2417,7 +2651,7 @@ async fn resolve_conflict(
             .and_then(|v| v.as_str())
             .map(String::from),
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn session_start(
@@ -2426,7 +2660,7 @@ async fn session_start(
     Json(body): Json<Value>,
 ) -> AppResult {
     check_writable(&state)?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2443,7 +2677,7 @@ async fn session_start(
             .into(),
         metadata: body.get("metadata").cloned().unwrap_or(json!({})),
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn session_end(
@@ -2453,7 +2687,7 @@ async fn session_end(
     body: Option<Json<Value>>,
 ) -> AppResult {
     check_writable(&state)?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -2463,7 +2697,7 @@ async fn session_end(
         session_id,
         summary,
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn personality(
@@ -2471,32 +2705,20 @@ async fn personality(
     headers: axum::http::HeaderMap,
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("personality");
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
-    execute_cmd(
-        engine,
-        Command::Personality,
-        state.control.clone(),
-        &state.inflight,
-    )
-    .await
+    execute_cmd(&state, db_id, engine, Command::Personality).await
 }
 
 async fn stats(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("stats");
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
-    execute_cmd(
-        engine,
-        Command::Stats,
-        state.control.clone(),
-        &state.inflight,
-    )
-    .await
+    execute_cmd(&state, db_id, engine, Command::Stats).await
 }
 
 async fn create_database(
@@ -2514,6 +2736,21 @@ async fn create_database(
         .as_str()
         .ok_or_else(|| app_error(StatusCode::BAD_REQUEST, "missing 'name'"))?
         .to_string();
+
+    // A database that only this node knows stops the others at the first
+    // write to it, and its id can be given out again (RFC 029).
+    if let Some(yrp) = &state.yrp {
+        let created_at = chrono::Utc::now().to_rfc3339();
+        let id = yrp
+            .create_database_replicated("v1/databases", &name, &name, "{}", created_at)
+            .await
+            .map_err(control_write_err)?;
+        return Ok(Json(json!({
+            "name": name,
+            "id": id,
+            "message": format!("database '{name}' created"),
+        })));
+    }
 
     // Create directly via control (no engine needed)
     let control = state.control.lock();
@@ -4069,7 +4306,7 @@ async fn ingest_claim_with_lineage(
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("ingest_claim_with_lineage");
     check_writable(&state)?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -4129,7 +4366,7 @@ async fn ingest_claim_with_lineage(
         weight: body.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0),
         source_lineage,
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn get_mobility(
@@ -4138,7 +4375,7 @@ async fn get_mobility(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("get_mobility");
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -4164,7 +4401,7 @@ async fn get_mobility(
             .cloned()
             .unwrap_or_else(|| "default".to_string()),
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn get_contest(
@@ -4173,7 +4410,7 @@ async fn get_contest(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("get_contest");
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -4199,7 +4436,7 @@ async fn get_contest(
             .cloned()
             .unwrap_or_else(|| "default".to_string()),
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn record_move_event(
@@ -4209,7 +4446,7 @@ async fn record_move_event(
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("record_move_event");
     check_writable(&state)?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -4256,7 +4493,7 @@ async fn record_move_event(
         side_effect_claim_ids: string_array("side_effect_claim_ids"),
         dependencies: string_array("dependencies"),
     };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 async fn list_flagged(
@@ -4265,7 +4502,7 @@ async fn list_flagged(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> AppResult {
     let _timer = crate::metrics::HandlerTimer::new("list_flagged");
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -4278,7 +4515,7 @@ async fn list_flagged(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(50);
     let cmd = Command::ListFlaggedPropositions { flag_mask, limit };
-    execute_cmd(engine, cmd, state.control.clone(), &state.inflight).await
+    execute_cmd(&state, db_id, engine, cmd).await
 }
 
 // ── RFC 010 PR-5: Jepsen / debug surface ───────────────────────────
@@ -4793,6 +5030,12 @@ async fn session_end_capture(
              session capture must run on the leader",
         ));
     }
+    if state.yrp.is_some() {
+        return Err(app_error(
+            StatusCode::NOT_IMPLEMENTED,
+            crate::yrp::route::refusal("turning a session summary into memories"),
+        ));
+    }
     if body.summary.trim().is_empty() {
         return Err(app_error(
             StatusCode::BAD_REQUEST,
@@ -5221,7 +5464,7 @@ async fn skill_define(
     }
 
     // ── Resolve engine + check duplicate ────────────────────
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -5255,6 +5498,14 @@ async fn skill_define(
                 // Tombstone the existing rid; new write below proceeds. Its
                 // text stays: a replaced version is history, not something
                 // the caller asked to erase.
+                //
+                // The replicated forget has no such switch, and would erase.
+                if state.yrp.is_some() {
+                    return Err(app_error(
+                        StatusCode::NOT_IMPLEMENTED,
+                        crate::yrp::route::refusal("replacing a skill (on_conflict=update)"),
+                    ));
+                }
                 let _ = engine.forget_keep_text(&existing_rid, None);
             }
             other => {
@@ -5287,6 +5538,8 @@ async fn skill_define(
     }
 
     execute_cmd(
+        &state,
+        db_id,
         engine,
         Command::Remember {
             text: body_text.to_string(),
@@ -5309,8 +5562,6 @@ async fn skill_define(
             emotional_state: None,
             embedding: None,
         },
-        state.control.clone(),
-        &state.inflight,
     )
     .await
 }
@@ -5435,7 +5686,7 @@ async fn skill_record_outcome(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -5455,6 +5706,8 @@ async fn skill_record_outcome(
         "context":     context,
     });
     execute_cmd(
+        &state,
+        db_id,
         engine,
         Command::Remember {
             text: format!(
@@ -5473,8 +5726,6 @@ async fn skill_record_outcome(
             emotional_state: None,
             embedding: None,
         },
-        state.control.clone(),
-        &state.inflight,
     )
     .await
 }
@@ -5492,7 +5743,7 @@ async fn skill_forget(
     check_writable(&state)?;
     validate_skill_id(&skill_id)
         .map_err(|e| app_error(StatusCode::BAD_REQUEST, format!("INVALID_SKILL_ID: {}", e)))?;
-    let (_, engine) = resolve_engine(
+    let (db_id, engine) = resolve_engine(
         &state,
         headers.get("authorization").and_then(|v| v.to_str().ok()),
     )?;
@@ -5504,13 +5755,7 @@ async fn skill_forget(
         )
     })?;
 
-    execute_cmd(
-        engine,
-        Command::Forget { rid },
-        state.control.clone(),
-        &state.inflight,
-    )
-    .await
+    execute_cmd(&state, db_id, engine, Command::Forget { rid }).await
 }
 
 /// Helper: scan skill_substrate and find the rid whose

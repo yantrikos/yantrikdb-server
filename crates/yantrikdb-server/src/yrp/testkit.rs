@@ -216,7 +216,9 @@ pub async fn spawn_node(
             data_dir: data_dir.clone(),
             cluster_secret: Some(SECRET.to_string()),
             tick_ms: 20,
-            election_ticks: (5, 10),
+            // 0.4 to 0.8 s. Shorter, a debug build on a busy machine takes its
+            // own slow disk writes for a dead leader and keeps re-electing.
+            election_ticks: (20, 40),
             heartbeat_ticks: 2,
             compact_after_entries: spec.compact_after_entries,
             leader_retain_entries: spec.leader_retain_entries,
@@ -348,16 +350,18 @@ pub async fn keyed_write_until_accepted(
     let body = json!({ "text": text, "embedding": emb, "idempotency_key": key });
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
+        let mut answers = Vec::new();
         for (i, n) in nodes.iter().enumerate() {
             let (st, resp) = post_json(n, "/v1/remember", &body).await;
             if st == reqwest::StatusCode::OK {
                 let rid = resp["rid"].as_str().expect("rid").to_string();
                 return (rid, i);
             }
+            answers.push((n.node_id, st, resp, *n.handle.status.borrow()));
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "no node accepted keyed write {key}"
+            "no node accepted keyed write {key}: {answers:?}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }

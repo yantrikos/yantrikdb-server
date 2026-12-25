@@ -268,6 +268,19 @@ where
                     }
                 }
 
+                // On a YRP node a write goes the way it goes over HTTP:
+                // through the replicated log, or it is refused. Run on the
+                // engine here, it would exist on this node only.
+                if state.yrp.is_some() && is_write_command(&cmd) {
+                    let answer =
+                        crate::http_gateway::execute_cmd(&state, db_id, Arc::clone(&engine), cmd)
+                            .await;
+                    for f in answer_frames(answer, stream_id)? {
+                        framed.send(f).await?;
+                    }
+                    continue;
+                }
+
                 // Run the engine call on a blocking thread so a slow op
                 // (think, consolidate, embed) cannot park the tokio worker
                 // serving this connection. Holding parking_lot::Mutex across
@@ -624,6 +637,37 @@ fn execute_and_respond(
             Err(_) => vec![],
         },
     }
+}
+
+/// The frames for an answer of the HTTP layer.
+fn answer_frames(
+    answer: Result<
+        axum::Json<serde_json::Value>,
+        (axum::http::StatusCode, axum::Json<serde_json::Value>),
+    >,
+    stream_id: u32,
+) -> anyhow::Result<Vec<Frame>> {
+    use axum::http::StatusCode;
+    let (status, body) = match answer {
+        Ok(axum::Json(value)) => {
+            let opcode = response_opcode_for_json(&value);
+            let payload = yantrikdb_protocol::pack(&value)?;
+            return Ok(vec![Frame::new(opcode, stream_id, payload)]);
+        }
+        Err((status, axum::Json(body))) => (status, body),
+    };
+    let code = match status {
+        StatusCode::BAD_REQUEST => error_codes::INVALID_PAYLOAD,
+        StatusCode::TEMPORARY_REDIRECT => error_codes::NOT_LEADER,
+        _ => error_codes::INTERNAL_ERROR,
+    };
+    // Errors come as {"error": {"message": ..}} or {"error": kind, "detail": ..}.
+    let text = |v: &serde_json::Value| v.as_str().map(String::from);
+    let message = text(&body["error"]["message"])
+        .or_else(|| text(&body["detail"]))
+        .or_else(|| text(&body["error"]))
+        .unwrap_or_else(|| status.to_string());
+    Ok(vec![make_error(stream_id, code, message)?])
 }
 
 fn response_opcode_for_json(value: &serde_json::Value) -> OpCode {

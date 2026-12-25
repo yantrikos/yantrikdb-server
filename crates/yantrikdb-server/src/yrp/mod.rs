@@ -33,6 +33,7 @@ pub mod driver;
 pub mod engine_sink;
 pub mod op;
 pub mod replica;
+pub mod route;
 pub mod runtime;
 pub mod transport;
 pub mod types;

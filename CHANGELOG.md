@@ -48,6 +48,8 @@ Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`
   node could not rejoin, and a single memory above the limit was never replicated. Nothing was logged. Peer
   messages now have their own limit, a backlog goes out in portions of 1 MiB, and a node that refuses messages is
   reported in the log. **Update all nodes:** the limit is on the receiving side.
+- **A YRP node with a damaged state file always goes into quarantine (#117).** If it had not applied anything yet,
+  it started as a new, empty node instead, and could forget a vote it had given or entries it had confirmed.
 - **The server logs again when `RUST_LOG` is not set.** The default filter named the package
   (`yantrikdb_server`) instead of the binary (`yantrikdb`), so nothing was printed, not even warnings. If you set
   `RUST_LOG=yantrikdb_server=info` yourself, as the example compose files did, change it to `yantrikdb=info`.

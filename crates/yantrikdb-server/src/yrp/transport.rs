@@ -56,6 +56,18 @@ const CONTROL_QUEUE_DEPTH: usize = 64;
 /// peer task behind a black-holed connection is not.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Extra time for a large message, per started MiB. Appends are bounded, but
+/// a rejoin grant carries the whole log.
+const SEND_TIMEOUT_PER_MIB: Duration = Duration::from_secs(1);
+
+/// Largest message a node accepts from a peer. Far above the limit for client
+/// requests, because a rejoin grant carries the whole log.
+pub const MAX_PEER_MESSAGE_BYTES: usize = 512 * 1024 * 1024;
+
+fn send_timeout(bytes: usize) -> Duration {
+    SEND_TIMEOUT + SEND_TIMEOUT_PER_MIB * (bytes / (1024 * 1024)) as u32
+}
+
 struct PeerQueues {
     /// Latest replication message only — newer supersedes older.
     latest: Mutex<Option<WireMsg>>,
@@ -75,7 +87,7 @@ impl HttpTransport {
     /// envelopes without it when configured).
     pub fn new(me: NodeId, peer_urls: BTreeMap<NodeId, String>, secret: Option<String>) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(SEND_TIMEOUT)
+            .connect_timeout(SEND_TIMEOUT)
             .build()
             .expect("reqwest client");
         let mut peers = BTreeMap::new();
@@ -132,6 +144,7 @@ async fn run_peer_sender(
     mut control_rx: mpsc::Receiver<WireMsg>,
 ) {
     let url = format!("{}/v1/yrp/msg", base.trim_end_matches('/'));
+    let mut refused = None;
     loop {
         // Control first (election traffic must not starve behind bulky
         // appends), then the latest replication message.
@@ -154,13 +167,30 @@ async fn run_peer_sender(
                 continue;
             }
         };
-        let mut req = client.post(&url).body(body);
+        let bytes = body.len();
+        let mut req = client.post(&url).timeout(send_timeout(bytes)).body(body);
         if let Some(s) = &secret {
             req = req.bearer_auth(s);
         }
-        if let Err(e) = req.send().await {
+        match req.send().await {
             // Silence IS the failure signal — the protocol retransmits.
-            tracing::debug!(?peer, error = %e, "YRP send failed (will retransmit)");
+            Err(e) => tracing::debug!(?peer, error = %e, "YRP send failed (will retransmit)"),
+            // A peer that is there but refuses us does not get better by
+            // retransmitting: wrong secret, or a message it does not take.
+            // Said once per reason, not on every heartbeat.
+            Ok(resp) => {
+                let status = resp.status();
+                let now = (!status.is_success()).then_some(status);
+                if now.is_some() && now != refused {
+                    tracing::warn!(
+                        peer = peer.0,
+                        %status,
+                        bytes,
+                        "peer refuses replication messages from this node"
+                    );
+                }
+                refused = now;
+            }
         }
     }
 }

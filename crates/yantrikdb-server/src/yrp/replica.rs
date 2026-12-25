@@ -94,6 +94,22 @@ impl PartialEq<u64> for Payload {
     }
 }
 
+impl Payload {
+    /// Bytes this payload adds to a message.
+    fn size(&self) -> usize {
+        match self {
+            Payload::Noop | Payload::Test(_) => 8,
+            Payload::Op(b) | Payload::Control(b) => b.len(),
+        }
+    }
+}
+
+/// How much one append carries to a peer that is behind. The rest follows
+/// once the peer confirmed it, with the next heartbeat at the latest. Without
+/// a bound, a peer that was down for a while is sent the whole backlog at
+/// once, again and again until it gets through in one piece.
+const MAX_APPEND_BYTES: usize = 1024 * 1024;
+
 /// One canonical-log entry. `payload` is the replicated command — engine
 /// mutation bytes on the production path (embedding bytes, provenance, HLC
 /// all inside), [`Payload::Noop`] for protocol-internal entries.
@@ -798,10 +814,17 @@ impl ReplicaCore {
                 None => self.base,
             }
         };
+        // At least one entry, whatever its size, or the peer would be stuck.
+        let mut bytes = 0;
         let entries: Vec<LogEntry> = self
             .log
             .iter()
             .skip((prev.index - self.base.index) as usize)
+            .take_while(|e| {
+                let first = bytes == 0;
+                bytes += e.payload.size();
+                first || bytes <= MAX_APPEND_BYTES
+            })
             .cloned()
             .collect();
         let msg = Message::AppendEntries {
@@ -1588,5 +1611,57 @@ impl ReplicaCore {
 
     fn vote_quorum_reached(&self) -> bool {
         self.votes.len() >= quorum(self.voters.len())
+    }
+}
+
+#[cfg(test)]
+mod append_size_tests {
+    use super::*;
+
+    /// A long backlog goes out in portions that each make progress, also when
+    /// a single entry is larger than a portion.
+    #[test]
+    fn a_backlog_is_sent_in_portions() {
+        let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
+        let sizes = [600, 600, 3000, 10, 10, 600].map(|kib| kib * 1024);
+        let log: Vec<LogEntry> = sizes
+            .iter()
+            .map(|n| LogEntry::unkeyed(Term(1), Payload::Op(vec![7; *n])))
+            .collect();
+        let hard = HardState::default();
+        let mut leader = ReplicaCore::new(NodeId(1), voters, hard, log, false);
+        leader.on_election_timeout();
+        leader.state_persisted();
+        let term = leader.current_term();
+        leader.on_message(
+            NodeId(3),
+            Message::VoteResponse {
+                term,
+                granted: true,
+            },
+            false,
+        );
+        leader.state_persisted();
+        assert_eq!(leader.role(), Role::Leader);
+
+        // The new leader's own no-op is entry 7.
+        let mut next = 1;
+        let mut portions = Vec::new();
+        while next <= 7 {
+            leader.next_index.insert(NodeId(2), next);
+            let mut out = Vec::new();
+            leader.send_append_to(NodeId(2), &mut out);
+            let Some(Effect::Send {
+                msg: Message::AppendEntries { prev, entries, .. },
+                ..
+            }) = out.pop()
+            else {
+                panic!("no append at {next}");
+            };
+            assert_eq!(prev.index, next - 1);
+            portions.push(entries.len());
+            next += entries.len() as u64;
+        }
+        assert_eq!(portions, [1, 1, 1, 4]);
     }
 }

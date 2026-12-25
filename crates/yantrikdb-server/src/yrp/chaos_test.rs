@@ -384,3 +384,69 @@ async fn straggler_beyond_gc_catches_up_and_compacted_claims_survive() {
     )
     .await;
 }
+
+/// A node that was down while the others wrote more than fits in one request
+/// of the client API (64 KiB, about ten memories at 384 dimensions) catches
+/// up. Peer messages used to share that limit: the leader sent everything the
+/// node had missed in one message, the node refused it, and that repeated
+/// forever without a word in any log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_missed_many_writes_catches_up() {
+    let _serial = serial_guard().await;
+    let (mut live, _tmps) = spawn_cluster(3, ClusterSpec::default()).await;
+    let all: Vec<&TestNode> = live.iter().collect();
+    keyed_write_until_accepted(&all, "m0", "before", &embedding(200.0)).await;
+    let down = live
+        .iter()
+        .position(|n| !n.handle.is_leader())
+        .expect("a follower");
+    let dead = live.remove(down).kill().await;
+
+    let up: Vec<&TestNode> = live.iter().collect();
+    // Long texts, so that the backlog also exceeds one append batch.
+    let filler = "x".repeat(30_000);
+    let mut rids = Vec::new();
+    for i in 0..60 {
+        let (key, text) = (format!("missed-{i}"), format!("missed {i} {filler}"));
+        let (rid, _) =
+            keyed_write_until_accepted(&up, &key, &text, &embedding(i as f32 * 3.0)).await;
+        rids.push(rid);
+    }
+
+    let back = dead.restart().await;
+    wait_for_recall(&back, &embedding(59.0 * 3.0), &rids[59]).await;
+    wait_for_recall(&back, &embedding(0.0), &rids[0]).await;
+}
+
+/// The same for a node that has to fetch the whole log again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quarantined_node_rejoins_a_cluster_with_a_long_log() {
+    let _serial = serial_guard().await;
+    let (mut live, _tmps) = spawn_cluster(3, ClusterSpec::default()).await;
+    let all: Vec<&TestNode> = live.iter().collect();
+    let filler = "x".repeat(30_000);
+    let mut last = String::new();
+    for i in 0..20 {
+        let (key, text) = (format!("long-{i}"), format!("long {i} {filler}"));
+        last = keyed_write_until_accepted(&all, &key, &text, &embedding(i as f32 * 3.0))
+            .await
+            .0;
+    }
+    let down = live
+        .iter()
+        .position(|n| !n.handle.is_leader())
+        .expect("a follower");
+    let dead = live.remove(down).kill().await;
+    std::fs::write(dead.data_dir.join("yrp.state"), b"CORRUPT GARBAGE BYTES").unwrap();
+
+    let back = dead.restart().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while back.handle.quarantine_reasons().is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "quarantined node never rejoined"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    wait_for_recall(&back, &embedding(19.0 * 3.0), &last).await;
+}

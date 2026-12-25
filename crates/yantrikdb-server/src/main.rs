@@ -1832,8 +1832,10 @@ async fn run_server(mut cfg: ServerConfig) -> anyhow::Result<()> {
                     pool.clone(),
                     control.clone(),
                 )) as Arc<dyn crate::commit::EngineResolver>;
-                let applier: Arc<dyn crate::commit::Applier> =
-                    Arc::new(crate::commit::EngineApplier::new(engine_resolver));
+                let applier: Arc<dyn crate::commit::Applier> = Arc::new(
+                    crate::commit::EngineApplier::new(engine_resolver)
+                        .with_patience(std::time::Duration::from_secs(600)),
+                );
                 let local: Arc<dyn crate::commit::MutationCommitter> = local_committer.clone();
                 let runtime_cfg = crate::yrp::runtime::YrpRuntimeConfig {
                     node_id: cfg.cluster.node_id as u64,

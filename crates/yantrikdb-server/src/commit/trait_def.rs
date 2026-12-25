@@ -194,6 +194,11 @@ pub enum CommitError {
         planned_rfc: &'static str,
     },
 
+    /// The engine would refuse this mutation for what it contains, so it
+    /// was not logged. The caller has to change the request.
+    #[error("invalid write: {message}")]
+    Invalid { message: String },
+
     /// Underlying storage / IO failure.
     #[error("storage failure: {message}")]
     StorageFailure { message: String },
@@ -241,6 +246,7 @@ impl CommitError {
             CommitError::NotYetImplemented { .. } => "not_yet_implemented",
             CommitError::StorageFailure { .. } => "storage_failure",
             CommitError::Shutdown => "shutdown",
+            CommitError::Invalid { .. } => "invalid",
             CommitError::NotLeader { .. } => "not_leader",
             CommitError::CommitTimeout { .. } => "commit_timeout",
         }

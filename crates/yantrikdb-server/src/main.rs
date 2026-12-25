@@ -1779,9 +1779,11 @@ async fn run_server(mut cfg: ServerConfig) -> anyhow::Result<()> {
         // alongside the existing data dir. Filename pinned so backup/DR
         // (RFC 012) can find it without config plumbing.
         let commit_log_path = cfg.server.data_dir.join("commit_log.sqlite");
+        let forgets = Arc::new(crate::commit::ForgetSignal::default());
         let local_committer = Arc::new(
             crate::commit::LocalSqliteCommitter::open(&commit_log_path)
-                .map_err(|e| anyhow::anyhow!("failed to open commit log: {e}"))?,
+                .map_err(|e| anyhow::anyhow!("failed to open commit log: {e}"))?
+                .with_observer(forgets.clone()),
         );
         tracing::info!(
             commit_log_path = %commit_log_path.display(),
@@ -1873,6 +1875,16 @@ async fn run_server(mut cfg: ServerConfig) -> anyhow::Result<()> {
                 (committer, Some(handle))
             }
         };
+
+        // Issue #126: what the engine erased also leaves this node's logs.
+        {
+            let mut logs: Vec<Arc<dyn crate::commit::ContentLog>> = vec![local_committer.clone()];
+            if let Some(h) = &yrp_handle {
+                logs.push(h.clone());
+            }
+            let pool = pool.clone();
+            crate::commit::LogRedactor::new(logs, move || pool.loaded(), forgets).spawn();
+        }
 
         // RFC 010 PR-5: fault-injection registry for Jepsen runs. Empty in
         // production builds; populated via /v1/debug/fault/inject.

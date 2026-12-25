@@ -23,7 +23,12 @@ Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`
 
 - **`/v1/forget` erases the content for good.** It used to hide the memory and leave its text in the store.
   Forgetting a merged summary also erases the memories behind it. Replacing a skill keeps the old version's text.
-  Not covered yet: the server's own commit log and the YRP log, which keep a copy of what was written (#126).
+  The server's own copies go too: each node, usually within a second, empties the entries of forgotten memories in
+  its commit log and, in YRP mode, in `yrp.state` (#126). The entries stay, with their index, operation id and rid.
+  When a database is first opened, this happens for everything forgotten before. Repeating a write whose memory was
+  forgotten since returns the original rid; its text can no longer be compared. Not covered: backups, copies of
+  `yrp.state` that a quarantine kept (`yrp.preserved-*`), entity names passed to `/v1/relate`, and nodes that are
+  switched off, until they are back.
 - **Similar memories are no longer merged unless asked.** `/v1/think` and the wire protocol's think request
   default to `run_consolidation: false`. The background worker still scans for conflicts, but merges only with the
   new setting `consolidate = true` under `[background]`. The maintenance cycle never merges; with engine 0.29 it
@@ -43,6 +48,8 @@ Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`
   node could not rejoin, and a single memory above the limit was never replicated. Nothing was logged. Peer
   messages now have their own limit, a backlog goes out in portions of 1 MiB, and a node that refuses messages is
   reported in the log. **Update all nodes:** the limit is on the receiving side.
+- **A YRP node with a damaged state file always goes into quarantine (#117).** If it had not applied anything yet,
+  it started as a new, empty node instead, and could forget a vote it had given or entries it had confirmed.
 - **The server logs again when `RUST_LOG` is not set.** The default filter named the package
   (`yantrikdb_server`) instead of the binary (`yantrikdb`), so nothing was printed, not even warnings. If you set
   `RUST_LOG=yantrikdb_server=info` yourself, as the example compose files did, change it to `yantrikdb=info`.

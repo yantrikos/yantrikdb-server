@@ -57,6 +57,7 @@ pub mod applier;
 pub mod local;
 pub mod materialize;
 pub mod mutation;
+pub mod redact;
 pub mod retention;
 pub mod submitter;
 pub mod tenant_pool;
@@ -68,6 +69,7 @@ pub use materialize::{
     Embedder, EntityExtractor, LocalMaterializer, MaterializeError, Materializer, RememberRequest,
 };
 pub use mutation::{MemoryMutation, OpId, TenantId};
+pub use redact::{ContentLog, ForgetSignal, LogRedactor};
 pub use retention::{
     BackupWatermarkContributor, FollowerLagContributor, HnswWatermarkContributor,
     RetentionContributor, RetentionError, RetentionPolicy, RetentionRegistry, SafePurgeWatermark,

@@ -295,6 +295,11 @@ fn apply_to_engine(
     log_index: u64,
     mutation: &MemoryMutation,
 ) -> Result<(), ApplyError> {
+    // The memory was forgotten and its content removed from the log before
+    // this node got here. The forget follows further up the log.
+    if mutation.is_redacted() {
+        return Ok(());
+    }
     match mutation {
         MemoryMutation::UpsertMemory {
             rid,

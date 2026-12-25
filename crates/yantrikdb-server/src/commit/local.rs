@@ -41,6 +41,7 @@
 //! existing-receipt response.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -52,6 +53,7 @@ use super::mutation::{MemoryMutation, OpId, TenantId};
 use super::trait_def::{
     CommitError, CommitOptions, CommitReceipt, CommittedEntry, MutationCommitter,
 };
+use crate::migrations::m005_log_redaction::{HAS_CONTENT, RID_EXPR};
 use crate::migrations::MigrationRunner;
 use crate::version::VersionedEvent;
 
@@ -64,6 +66,9 @@ pub struct LocalSqliteCommitter {
     /// so the commit layer doesn't take a hard dependency on each
     /// consumer's concrete type.
     observers: Vec<Arc<dyn super::CommitObserver>>,
+    /// The write-ahead log may still hold content that was redacted. Starts
+    /// true: the last run may have stopped before emptying it.
+    wal_holds_redacted: AtomicBool,
 }
 
 impl LocalSqliteCommitter {
@@ -79,6 +84,7 @@ impl LocalSqliteCommitter {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             observers: Vec::new(),
+            wal_holds_redacted: AtomicBool::new(true),
         })
     }
 
@@ -92,6 +98,7 @@ impl LocalSqliteCommitter {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             observers: Vec::new(),
+            wal_holds_redacted: AtomicBool::new(true),
         })
     }
 
@@ -109,10 +116,12 @@ impl LocalSqliteCommitter {
         // strong enough for our write path (we replicate via the commit
         // log; even a power loss between fsyncs is recoverable from peers).
         // foreign_keys=ON: enforce referential integrity if any future
-        // schema adds FKs.
+        // schema adds FKs. secure_delete=ON: redacting an entry overwrites
+        // the old bytes with zeros (issue #126).
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;\n\
              PRAGMA synchronous=NORMAL;\n\
+             PRAGMA secure_delete=ON;\n\
              PRAGMA foreign_keys=ON;",
         )
         .map_err(|e| CommitError::StorageFailure {
@@ -220,6 +229,72 @@ impl LocalSqliteCommitter {
     }
 }
 
+impl super::ContentLog for LocalSqliteCommitter {
+    fn redact(&self, tenant_id: TenantId, rids: &[String]) -> Result<usize, String> {
+        let select = format!(
+            "SELECT log_index, payload FROM memory_commit_log
+             WHERE tenant_id = ?1 AND {RID_EXPR} = ?2 AND {HAS_CONTENT}"
+        );
+        let mut emptied = 0;
+        // In portions, so that writes do not wait for a long list.
+        for portion in rids.chunks(200) {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(|e| format!("begin: {e}"))?;
+            let mut done = 0;
+            for rid in portion {
+                let rows: Vec<(i64, Vec<u8>)> = tx
+                    .prepare_cached(&select)
+                    .and_then(|mut s| {
+                        s.query_map(params![tenant_id.0, rid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                            .collect()
+                    })
+                    .map_err(|e| format!("find log entries: {e}"))?;
+                for (log_index, payload) in rows {
+                    let mutation: MemoryMutation = serde_json::from_slice(&payload)
+                        .map_err(|e| format!("log entry {log_index} is unreadable: {e}"))?;
+                    let Some(empty) = mutation.redacted() else {
+                        continue;
+                    };
+                    let payload =
+                        serde_json::to_vec(&empty).map_err(|e| format!("serialize: {e}"))?;
+                    tx.execute(
+                        "UPDATE memory_commit_log
+                         SET payload = ?3, redacted_at_unix_micros = ?4
+                         WHERE tenant_id = ?1 AND log_index = ?2",
+                        params![
+                            tenant_id.0,
+                            log_index,
+                            payload,
+                            systime_to_micros(SystemTime::now())
+                        ],
+                    )
+                    .map_err(|e| format!("empty log entry {log_index}: {e}"))?;
+                    done += 1;
+                }
+            }
+            if done > 0 {
+                self.wal_holds_redacted.store(true, Ordering::Release);
+            }
+            tx.commit().map_err(|e| format!("commit: {e}"))?;
+            emptied += done;
+        }
+
+        // The write-ahead log still has the pages as they were written.
+        if self.wal_holds_redacted.load(Ordering::Acquire) {
+            let conn = self.conn.lock();
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                .map_err(|e| format!("checkpoint: {e}"))?;
+            if busy == 0 {
+                self.wal_holds_redacted.store(false, Ordering::Release);
+            } else {
+                tracing::debug!("commit log is being read; emptying its WAL next time");
+            }
+        }
+        Ok(emptied)
+    }
+}
+
 #[async_trait]
 impl MutationCommitter for LocalSqliteCommitter {
     async fn commit(
@@ -254,7 +329,7 @@ impl MutationCommitter for LocalSqliteCommitter {
             // Idempotency check. Client-provided op_ids exercise this
             // path routinely (HTTP retries, network blips).
             if let Some(existing) = Self::lookup_by_op_id(&conn, tenant_id, op_id)? {
-                if existing.mutation == mutation_for_blocking {
+                if existing.mutation.same_write(&mutation_for_blocking) {
                     return Ok(CommitReceipt {
                         op_id: existing.op_id,
                         tenant_id: existing.tenant_id,
@@ -317,8 +392,9 @@ impl MutationCommitter for LocalSqliteCommitter {
                     op_id, op_kind, payload,
                     wire_version_major, wire_version_minor,
                     schema_table, schema_version,
-                    committed_at_unix_micros, applied_at_unix_micros
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    committed_at_unix_micros, applied_at_unix_micros,
+                    redacted_at_unix_micros
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     tenant_id.0,
                     next_index as i64,
@@ -332,6 +408,8 @@ impl MutationCommitter for LocalSqliteCommitter {
                     schema_version_int,
                     now_micros,
                     applied_micros,
+                    // A follower can receive an entry that is already empty.
+                    mutation_for_blocking.is_redacted().then_some(now_micros),
                 ],
             );
             match inserted {
@@ -816,6 +894,122 @@ mod tests {
         assert!(matches!(err, CommitError::OpIdCollision { .. }));
         // Original entry untouched.
         assert_eq!(c.high_watermark(t).await.unwrap(), 1);
+    }
+
+    fn upsert_rid(rid: &str, body: &str) -> MemoryMutation {
+        let mut m = upsert(body);
+        if let MemoryMutation::UpsertMemory {
+            rid: r, embedding, ..
+        } = &mut m
+        {
+            *r = rid.into();
+            *embedding = Some(vec![0.5; 64]);
+        }
+        m
+    }
+
+    fn files_with(dir: &std::path::Path, word: &str) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| {
+                let bytes = std::fs::read(p).unwrap();
+                bytes.windows(word.len()).any(|w| w == word.as_bytes())
+            })
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Issue #126: the content leaves the files; the entry, its position and
+    /// its receipt stay.
+    #[tokio::test]
+    async fn redact_removes_the_content_and_keeps_the_entry() {
+        use crate::commit::ContentLog;
+        let dir = tempfile::tempdir().unwrap();
+        let c = LocalSqliteCommitter::open(dir.path().join("log.sqlite")).unwrap();
+        let (t1, t2) = (TenantId::new(1), TenantId::new(2));
+        let op = OpId::new_random();
+        let opts = || CommitOptions::new().with_op_id(op);
+        // Long enough to need overflow pages.
+        let secret = upsert_rid("r1", &"QUOKKASECRET ".repeat(2000));
+        let first = c.commit(t1, secret.clone(), opts()).await.unwrap();
+        c.commit(t1, upsert_rid("r2", "WOMBATKEPT"), CommitOptions::new())
+            .await
+            .unwrap();
+        c.commit(t2, upsert_rid("r1", "NUMBATKEPT"), CommitOptions::new())
+            .await
+            .unwrap();
+        assert!(!files_with(dir.path(), "QUOKKASECRET").is_empty());
+
+        let rids = ["r1".to_string(), "never-written".to_string()];
+        assert_eq!(c.redact(t1, &rids).unwrap(), 1);
+        assert_eq!(c.redact(t1, &rids).unwrap(), 0, "nothing left to do");
+        assert_eq!(files_with(dir.path(), "QUOKKASECRET"), Vec::<String>::new());
+        assert!(!files_with(dir.path(), "WOMBATKEPT").is_empty());
+        assert!(!files_with(dir.path(), "NUMBATKEPT").is_empty(), "tenant 2");
+
+        let log = c.read_range(t1, 1, 10).await.unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!((log[0].log_index, log[0].op_id), (1, op));
+        assert!(log[0].mutation.is_redacted());
+
+        // The client repeats the write it never got an answer for.
+        let again = c.commit(t1, secret, opts()).await.unwrap();
+        assert_eq!(again, first);
+        let err = c.commit(t1, upsert_rid("r9", "other"), opts()).await;
+        assert!(matches!(err, Err(CommitError::OpIdCollision { .. })));
+        assert_eq!(c.high_watermark(t1).await.unwrap(), 2);
+    }
+
+    /// Without the index, every forget would read the whole log.
+    #[tokio::test]
+    async fn redact_finds_entries_by_index() {
+        let c = LocalSqliteCommitter::open_in_memory().unwrap();
+        let conn = c.conn.lock();
+        let plan: String = conn
+            .query_row(
+                &format!(
+                    "EXPLAIN QUERY PLAN SELECT log_index, payload FROM memory_commit_log
+                     WHERE tenant_id = ?1 AND {RID_EXPR} = ?2 AND {HAS_CONTENT}"
+                ),
+                params![1, "r"],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("idx_memory_commit_log_content_rid"), "{plan}");
+    }
+
+    /// A log written by an older server, with an unreadable entry in it.
+    #[tokio::test]
+    async fn redact_works_on_a_log_from_before_the_migration() {
+        use crate::commit::ContentLog;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sqlite");
+        let t = TenantId::new(1);
+        {
+            let c = LocalSqliteCommitter::open(&path).unwrap();
+            c.commit(t, upsert_rid("r1", "QUOKKASECRET"), CommitOptions::new())
+                .await
+                .unwrap();
+            c.conn
+                .lock()
+                .execute_batch(
+                    "DROP INDEX idx_memory_commit_log_content_rid;
+                     ALTER TABLE memory_commit_log DROP COLUMN redacted_at_unix_micros;
+                     DELETE FROM _yantrikdb_meta_migrations WHERE id = 5;
+                     INSERT INTO _yantrikdb_meta_migrations SELECT 4, 'raft_log', applied_at_unix_micros
+                         FROM _yantrikdb_meta_migrations WHERE id = 3;
+                     INSERT INTO memory_commit_log
+                         SELECT tenant_id, 2, term, 'x', op_kind, x'ff00', wire_version_major,
+                                wire_version_minor, schema_table, schema_version,
+                                committed_at_unix_micros, applied_at_unix_micros
+                         FROM memory_commit_log;",
+                )
+                .unwrap();
+        }
+        let c = LocalSqliteCommitter::open(&path).unwrap();
+        assert_eq!(c.redact(t, &["r1".to_string()]).unwrap(), 1);
+        assert_eq!(files_with(dir.path(), "QUOKKASECRET"), Vec::<String>::new());
     }
 
     #[tokio::test]

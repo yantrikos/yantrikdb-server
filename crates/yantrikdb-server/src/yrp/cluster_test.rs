@@ -737,10 +737,13 @@ async fn spawn_node_inner(node_id: u64, peers: Vec<YrpPeer>, port: u16) -> Node 
         Some(SECRET.to_string()),
     ));
 
-    let local: Arc<dyn crate::commit::MutationCommitter> = Arc::new(
+    let forgets = Arc::new(crate::commit::ForgetSignal::default());
+    let committer = Arc::new(
         crate::commit::LocalSqliteCommitter::open(data_dir.join("commit_log.sqlite"))
-            .expect("commit log"),
+            .expect("commit log")
+            .with_observer(forgets.clone()),
     );
+    let local: Arc<dyn crate::commit::MutationCommitter> = committer.clone();
     let resolver = Arc::new(crate::tenant_pool::TenantPoolEngineResolver::new(
         pool.clone(),
         control.clone(),
@@ -765,6 +768,15 @@ async fn spawn_node_inner(node_id: u64, peers: Vec<YrpPeer>, port: u16) -> Node 
         control.clone(),
     )
     .expect("yrp spawn");
+    {
+        let pool = pool.clone();
+        crate::commit::LogRedactor::new(
+            vec![committer, handle.clone()],
+            move || pool.loaded(),
+            forgets,
+        )
+        .spawn();
+    }
     let commit_log: Arc<dyn crate::commit::MutationCommitter> =
         Arc::new(YrpCommitter::new(handle.clone(), local));
 

@@ -237,7 +237,80 @@ pub enum MemoryMutation {
     },
 }
 
+/// Metadata of an emptied [`MemoryMutation::UpsertMemory`].
+const REDACTED: &str = "_redacted";
+
 impl MemoryMutation {
+    /// This mutation without the memory's content, or `None` if it carries
+    /// none. Used once the memory was erased, see [`super::redact`].
+    ///
+    /// An emptied upsert stays a well-formed one, with a zero vector of the
+    /// same length: a node on an older version applies it as an empty memory,
+    /// which the forget that follows removes, instead of stopping on it.
+    ///
+    /// Edges are not touched. They come from `/v1/relate`, not from a memory.
+    pub fn redacted(&self) -> Option<Self> {
+        let mut out = self.clone();
+        match &mut out {
+            MemoryMutation::UpsertMemory {
+                text,
+                emotional_state,
+                embedding,
+                metadata,
+                extracted_entities,
+                ..
+            } => {
+                text.clear();
+                *emotional_state = None;
+                if let Some(v) = embedding {
+                    v.fill(0.0);
+                }
+                *metadata = serde_json::json!({ REDACTED: true });
+                extracted_entities.clear();
+            }
+            MemoryMutation::UpdateMemoryPatch {
+                text,
+                metadata_patch,
+                ..
+            } => {
+                *text = None;
+                *metadata_patch = None;
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    /// True for an upsert whose content was removed by [`Self::redacted`].
+    /// There is nothing to apply: the memory is already forgotten.
+    pub fn is_redacted(&self) -> bool {
+        match self {
+            MemoryMutation::UpsertMemory {
+                text,
+                embedding,
+                metadata,
+                ..
+            } => {
+                text.is_empty()
+                    && metadata.get(REDACTED) == Some(&serde_json::Value::Bool(true))
+                    && embedding.iter().flatten().all(|x| *x == 0.0)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether two mutations are the same write, where one of them may have
+    /// lost its content since. A repeated operation is recognised by this, so
+    /// a retry after the memory was forgotten gets its original receipt and
+    /// not a collision.
+    pub fn same_write(&self, other: &Self) -> bool {
+        self == other
+            || match (self.redacted(), other.redacted()) {
+                (Some(a), Some(b)) => (*self == a || *other == b) && a == b,
+                _ => false,
+            }
+    }
+
     /// Stable identifier for metrics + logs. Never change these strings.
     pub fn variant_name(&self) -> &'static str {
         match self {
@@ -404,6 +477,61 @@ mod tests {
             embedding_model: None,
             metadata: serde_json::json!({}),
         }
+    }
+
+    #[test]
+    fn redacted_keeps_the_shape_and_drops_the_content() {
+        let full = MemoryMutation::UpsertMemory {
+            rid: "r1".into(),
+            text: "the safe code is 4711".into(),
+            memory_type: "semantic".into(),
+            importance: 0.7,
+            valence: 0.1,
+            half_life: 168.0,
+            namespace: "home".into(),
+            certainty: 1.0,
+            domain: "general".into(),
+            source: "user".into(),
+            emotional_state: Some("worry".into()),
+            embedding: Some(vec![0.5, -0.5, 0.25]),
+            extracted_entities: vec!["safe".into()],
+            created_at_unix_micros: Some(5),
+            embedding_model: Some("default".into()),
+            metadata: serde_json::json!({"note": "4711"}),
+        };
+        let empty = full.redacted().unwrap();
+        assert!(!full.is_redacted());
+        assert!(empty.is_redacted());
+        assert_eq!(empty.redacted().as_ref(), Some(&empty));
+        let json = serde_json::to_string(&empty).unwrap();
+        for gone in ["4711", "safe", "worry", "0.5", "0.25"] {
+            assert!(!json.contains(gone), "{gone} is still in {json}");
+        }
+        for kept in ["\"r1\"", "\"home\"", "[0.0,0.0,0.0]"] {
+            assert!(json.contains(kept), "{kept} is missing from {json}");
+        }
+
+        assert!(full.same_write(&empty) && empty.same_write(&full));
+        let mut other = full.clone();
+        if let MemoryMutation::UpsertMemory { text, .. } = &mut other {
+            *text = "something else".into();
+        }
+        assert!(!full.same_write(&other), "two full writes must be equal");
+        if let MemoryMutation::UpsertMemory { rid, .. } = &mut other {
+            *rid = "r2".into();
+        }
+        assert!(!empty.same_write(&other), "another memory is another write");
+    }
+
+    /// Nothing a client can send is taken for an emptied entry, except an
+    /// empty text with a zero vector and our own marker.
+    #[test]
+    fn an_ordinary_empty_memory_is_not_redacted() {
+        let mut m = upsert_example();
+        if let MemoryMutation::UpsertMemory { text, .. } = &mut m {
+            text.clear();
+        }
+        assert!(!m.is_redacted());
     }
 
     #[test]

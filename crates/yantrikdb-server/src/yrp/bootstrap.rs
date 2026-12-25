@@ -151,8 +151,12 @@ pub fn inspect(
     recovered: &RecoveredState,
 ) -> BootDecision {
     // Fresh node: nothing on disk at all → healthy with defaults. (A blank
-    // disk is not "torn" — there is nothing to be torn.)
-    if recovered.cluster_id.is_none()
+    // disk is not "torn" — there is nothing to be torn.) A file that is there
+    // but cannot be read also yields no values, and is not blank: the node may
+    // have voted and accepted entries before it applied any (issue #117).
+    if recovered.integrity.hard_state_verified
+        && recovered.integrity.log_verified
+        && recovered.cluster_id.is_none()
         && recovered.hard.is_none()
         && recovered.log.is_none()
         && recovered.commit_marker == 0
@@ -456,6 +460,23 @@ mod tests {
             BootDecision::Quarantine { reasons, .. } => {
                 panic!("fresh node quarantined: {reasons:?}")
             }
+        }
+    }
+
+    /// The node was stopped before it applied anything, and its state file is
+    /// unreadable. It may have voted already, so it is not a fresh node.
+    #[test]
+    fn unreadable_state_is_not_a_blank_disk() {
+        let mut unreadable = RecoveredState::blank();
+        unreadable.integrity = Integrity {
+            hard_state_verified: false,
+            log_verified: false,
+        };
+        match inspect(CLUSTER, u32::MAX, &unreadable) {
+            BootDecision::Quarantine { reasons, .. } => {
+                assert!(reasons.iter().any(|r| r.is_corruption_evidence()));
+            }
+            BootDecision::Healthy { .. } => panic!("started as a fresh node"),
         }
     }
 

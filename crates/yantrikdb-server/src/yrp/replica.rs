@@ -57,9 +57,10 @@ use super::types::{quorum, HardState, LogPosition, NodeId, Term};
 /// The replicated command a log entry carries (runtime-integration slice —
 /// this is where the opaque Phase A/B `u64` became real bytes).
 ///
-/// Equality is load-bearing: the append-path duplicate check and the sim's
-/// committed-entry ledgers compare entries structurally, so two ops are the
-/// same entry iff their bytes are the same.
+/// Equality is load-bearing: the sim's committed-entry ledgers compare entries
+/// structurally, so two ops are the same entry iff their bytes are the same.
+/// The append path compares with [`LogEntry::same_entry`], which also accepts
+/// an entry whose content one side has removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Payload {
     /// The no-op a new leader appends on election (§5.4.2 — lets prior-term
@@ -142,6 +143,20 @@ impl LogEntry {
             key: None,
             activate: None,
         }
+    }
+
+    /// Whether this is the same log entry as `other`. Nodes empty the entries
+    /// of forgotten memories on their own (issue #126), so the leader and a
+    /// follower can hold the same entry with and without its content.
+    pub fn same_entry(&self, other: &Self) -> bool {
+        self == other
+            || (self.term == other.term
+                && self.key == other.key
+                && self.activate == other.activate
+                && match (&self.payload, &other.payload) {
+                    (Payload::Op(a), Payload::Op(b)) => super::op::same_op(a, b),
+                    _ => false,
+                })
     }
 }
 
@@ -577,6 +592,41 @@ impl ReplicaCore {
             },
             vec![persist],
         ))
+    }
+
+    /// Replace the payload of already applied entries, for removing the
+    /// content of forgotten memories (issue #126). `with` returns the new
+    /// payload, or `None` to leave the entry alone. Position, term, key and
+    /// claims stay, so nothing the protocol decides on changes.
+    ///
+    /// `applied` is the caller's durable apply marker, which is never ahead of
+    /// what the cluster committed (our own `commit` is, for a moment, after a
+    /// restart). Crash replay re-applies what is above it from this log, so
+    /// nothing above it may lose content.
+    pub fn rewrite_applied(
+        &mut self,
+        indices: &[u64],
+        applied: u64,
+        with: impl Fn(&Payload) -> Option<Payload>,
+    ) -> Vec<Effect> {
+        let mut changed = false;
+        for &index in indices {
+            if index <= self.base.index || index > applied {
+                continue;
+            }
+            let slot = (index - self.base.index) as usize - 1;
+            if let Some(entry) = self.log.get_mut(slot) {
+                if let Some(payload) = with(&entry.payload) {
+                    entry.payload = payload;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            vec![self.stage_log()]
+        } else {
+            Vec::new()
+        }
     }
 
     // ── accessors ──────────────────────────────────────────────────
@@ -1211,7 +1261,7 @@ impl ReplicaCore {
         for e in &entries {
             idx += 1;
             match self.entry(idx) {
-                Some(existing) if *existing == *e => {}
+                Some(existing) if existing.same_entry(e) => {}
                 Some(_) => {
                     if idx <= self.commit {
                         debug_assert!(false, "conflict at/below commit index — corruption");
@@ -1615,6 +1665,7 @@ impl ReplicaCore {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod append_size_tests {
     use super::*;
 
@@ -1663,5 +1714,119 @@ mod append_size_tests {
             next += entries.len() as u64;
         }
         assert_eq!(portions, [1, 1, 1, 4]);
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use crate::commit::{MemoryMutation, OpId, TenantId};
+    use crate::yrp::op::{redact_op, YrpOp};
+
+    fn entry(term: u64, rid: &str, text: &str) -> LogEntry {
+        let op = YrpOp {
+            tenant_id: TenantId::new(1),
+            op_id: OpId::new_random(),
+            mutation: MemoryMutation::UpsertMemory {
+                rid: rid.into(),
+                text: text.into(),
+                memory_type: "semantic".into(),
+                importance: 0.5,
+                valence: 0.0,
+                half_life: 168.0,
+                metadata: serde_json::json!({}),
+                namespace: "ns".into(),
+                certainty: 1.0,
+                domain: "work".into(),
+                source: "user".into(),
+                emotional_state: None,
+                embedding: Some(vec![0.25, -0.5]),
+                extracted_entities: vec![],
+                created_at_unix_micros: Some(1),
+                embedding_model: Some("default".into()),
+            },
+            idempotency_key: None,
+        };
+        LogEntry::unkeyed(Term(term), Payload::Op(op.encode().unwrap()))
+    }
+
+    fn emptied(e: &LogEntry) -> LogEntry {
+        LogEntry {
+            payload: redact_op(&e.payload).expect("has content"),
+            ..e.clone()
+        }
+    }
+
+    fn append(f: &mut ReplicaCore, term: u64, entries: Vec<LogEntry>, commit: u64) -> bool {
+        let mut effects = f.on_message(
+            NodeId(1),
+            Message::AppendEntries {
+                term: Term(term),
+                leader: NodeId(1),
+                prev: LogPosition::ZERO,
+                entries,
+                commit,
+            },
+            false,
+        );
+        effects.extend(f.state_persisted());
+        effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::Send {
+                    msg: Message::AppendResponse { success: true, .. },
+                    ..
+                }
+            )
+        })
+    }
+
+    fn follower() -> ReplicaCore {
+        let voters = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
+        ReplicaCore::new(NodeId(2), voters, HardState::default(), Vec::new(), false)
+    }
+
+    /// Each node empties its log by itself, so leader and follower hold the
+    /// same committed entry in different forms. That must not look like a
+    /// conflict: a follower that refuses committed entries never catches up.
+    #[test]
+    fn an_emptied_entry_is_still_the_same_entry() {
+        let (a, b) = (entry(1, "a", "QUOKKA"), entry(1, "b", "WOMBAT"));
+        let mut f = follower();
+        assert!(append(&mut f, 1, vec![a.clone(), b.clone()], 2));
+
+        // The follower was first.
+        assert_eq!(f.rewrite_applied(&[1], 2, redact_op).len(), 1);
+        f.state_persisted();
+        assert!(append(&mut f, 1, vec![a.clone(), b.clone()], 2));
+        assert_eq!(f.entry(1), Some(&emptied(&a)), "stays empty");
+
+        // The leader was first.
+        assert!(append(&mut f, 1, vec![emptied(&a), emptied(&b)], 2));
+        assert_eq!(f.entry(2), Some(&b), "ours goes when we apply the forget");
+        assert_eq!(f.last_index(), 2);
+        assert!(f.rewrite_applied(&[1], 2, redact_op).is_empty(), "no write");
+    }
+
+    /// Crash replay applies what is above the marker from this log.
+    #[test]
+    fn entries_that_are_not_applied_keep_their_content() {
+        let (a, b) = (entry(1, "a", "QUOKKA"), entry(1, "b", "WOMBAT"));
+        let mut f = follower();
+        assert!(append(&mut f, 1, vec![a.clone(), b.clone()], 2));
+        assert_eq!(f.rewrite_applied(&[0, 1, 2, 99], 1, redact_op).len(), 1);
+        assert_eq!(f.entry(1), Some(&emptied(&a)));
+        assert_eq!(f.entry(2), Some(&b));
+    }
+
+    /// A different write at the same position is still a conflict.
+    #[test]
+    fn another_op_still_replaces_an_uncommitted_entry() {
+        let (a, b) = (entry(1, "a", "QUOKKA"), entry(1, "b", "WOMBAT"));
+        let mut f = follower();
+        assert!(append(&mut f, 1, vec![a.clone(), b], 1));
+        let other = emptied(&entry(1, "c", "NUMBAT"));
+        assert!(append(&mut f, 1, vec![a, other.clone()], 1));
+        assert_eq!(f.entry(2), Some(&other));
     }
 }

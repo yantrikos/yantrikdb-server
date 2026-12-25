@@ -524,12 +524,9 @@ pub(super) async fn recall(
         skip_reinforce: true,
     };
     let start = Instant::now();
-    let Json(mut out) = tokio::time::timeout(
-        RECALL_WAIT,
-        execute_cmd(engine, cmd, state.control.clone(), &state.inflight),
-    )
-    .await
-    .map_err(|_| busy_error())??;
+    let Json(mut out) = tokio::time::timeout(RECALL_WAIT, execute_cmd(&state, id, engine, cmd))
+        .await
+        .map_err(|_| busy_error())??;
     if let Some(o) = out.as_object_mut() {
         o.insert(
             "elapsed_ms".into(),
@@ -556,12 +553,9 @@ pub(super) async fn conflicts(
         namespace: None,
         limit: q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100),
     };
-    tokio::time::timeout(
-        ENGINE_WAIT,
-        execute_cmd(engine, cmd, state.control.clone(), &state.inflight),
-    )
-    .await
-    .map_err(|_| busy_error())?
+    tokio::time::timeout(ENGINE_WAIT, execute_cmd(&state, id, engine, cmd))
+        .await
+        .map_err(|_| busy_error())?
 }
 
 #[derive(serde::Deserialize)]

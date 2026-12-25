@@ -42,6 +42,19 @@ Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`
 
 ### Fixed
 
+- **On a YRP cluster, a confirmed write is on every node (#131).** Writes over the wire protocol, skills, claims,
+  aliases, move events, conflict decisions and `POST /v1/databases` ran on the leader alone. They were confirmed,
+  and gone after a failover.
+  - **Now replicated:** the wire protocol's remember, batch, forget and relate, defining a skill, recording an
+    outcome, forgetting a skill, and creating a database.
+  - **Now refused with 501**, because there is no replicated form yet: claims, aliases, move events, settling a
+    conflict in favour of one memory, replacing a skill (`on_conflict=update`), turning a session summary into
+    memories, and merging memories (`run_consolidation`).
+  - **Still on one node,** with `"replicated": false` in the answer: `think`, sessions, and `keep_both`.
+  - The maintenance cycle on a YRP node no longer settles conflicts by itself, nor splits or repairs memories.
+- **Forgetting a merged summary on a YRP cluster forgets the memories behind it on every node (#122).** The other
+  nodes never had the summary and kept them.
+- **`/v1/forget` says whether there was something to forget.** `found` was always `true`.
 - **A write the engine cannot take no longer stops a YRP cluster.** Such a write (a vector of the wrong length, no
   vector on a server without an embedder, a value too large for a 32-bit number, metadata nested about 125 levels
   deep) was only refused when it was applied, after it was in the replicated log. Every node then stopped applying,

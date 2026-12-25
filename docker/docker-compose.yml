@@ -23,7 +23,7 @@ services:
       - yantrikdb-1-data:/var/lib/yantrikdb
       - ./node1.toml:/etc/yantrikdb/yantrikdb.toml:ro
     environment:
-      - RUST_LOG=yantrikdb_server=info
+      - RUST_LOG=yantrikdb=info
     command: yantrikdb serve --config /etc/yantrikdb/yantrikdb.toml
 
   yantrikdb-2:
@@ -38,7 +38,7 @@ services:
       - yantrikdb-2-data:/var/lib/yantrikdb
       - ./node2.toml:/etc/yantrikdb/yantrikdb.toml:ro
     environment:
-      - RUST_LOG=yantrikdb_server=info
+      - RUST_LOG=yantrikdb=info
     command: yantrikdb serve --config /etc/yantrikdb/yantrikdb.toml
 
   yantrikdb-witness:

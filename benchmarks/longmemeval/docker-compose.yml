@@ -21,7 +21,7 @@ services:
       - lme-data:/var/lib/yantrikdb
       - ./yantrikdb_single.toml:/etc/yantrikdb/yantrikdb.toml:ro
     environment:
-      - RUST_LOG=yantrikdb_server=info
+      - RUST_LOG=yantrikdb=info
     command: yantrikdb serve --config /etc/yantrikdb/yantrikdb.toml
 
 volumes:

@@ -426,14 +426,21 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
+/// What is logged when `RUST_LOG` is not set.
+const DEFAULT_LOG_FILTER: &str = "yantrikdb=info";
+
 async fn async_main() -> anyhow::Result<()> {
     // Structured logging. Set YANTRIKDB_LOG_JSON=1 for newline-delimited JSON
     // output (for log aggregators, grep-friendly ops). Default is human-readable.
     //
     // When built with --features tokio-console, the console-subscriber layer
     // is added for live runtime inspection via `tokio-console`.
+    //
+    // The binary is called `yantrikdb`, so that is the target its modules log
+    // under (the engine crate shares the name). A filter on the package name,
+    // `yantrikdb_server`, matches nothing.
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "yantrikdb_server=info".into());
+        .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into());
 
     #[cfg(feature = "tokio-console")]
     {
@@ -2190,4 +2197,16 @@ async fn shutdown_signal() {
     tokio::signal::ctrl_c()
         .await
         .expect("failed to install ctrl+c handler");
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    /// `EnvFilter` accepts any target name, so a wrong one fails silently:
+    /// the server runs and prints nothing, warnings included.
+    #[test]
+    fn default_log_filter_names_this_binary() {
+        let target = super::DEFAULT_LOG_FILTER.split('=').next().unwrap();
+        let ours = module_path!().split("::").next().unwrap();
+        assert_eq!(target, ours);
+    }
 }

@@ -42,6 +42,15 @@ Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`
 
 ### Fixed
 
+- **A write the engine cannot take no longer stops a YRP cluster.** Such a write (a vector of the wrong length, no
+  vector on a server without an embedder, a value too large for a 32-bit number, metadata nested about 125 levels
+  deep) was only refused when it was applied, after it was in the replicated log. Every node then stopped applying,
+  for all databases, and again after every restart, while `/v1/health` said `ok`. One request with an ordinary
+  token was enough. Now a write is checked before it is logged, and refused with 400 `invalid_write`; this also
+  applies to a single server, which answered 503 before. A cluster that already has such an entry skips it, says so
+  in the log, and goes on. If a database holds no vectors yet, or the entry is unreadable, that cannot be decided
+  automatically: the log then says to start the nodes once with `YANTRIKDB_YRP_SKIP_INVALID=1`. A YRP node also
+  waits out a busy engine instead of stopping.
 - **A YRP node that was down for a while catches up.** Messages between nodes shared the 64 KiB limit for client
   requests. The leader sends a node everything it missed, so after about ten memories of 384 dimensions that
   message was refused, and it was sent again and refused again from then on. The node stayed behind, a quarantined

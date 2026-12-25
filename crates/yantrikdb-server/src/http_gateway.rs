@@ -232,6 +232,13 @@ fn commit_error_to_app_error(err: crate::commit::CommitError) -> AppError {
                 "retry_after_ms": 1000,
             })),
         ),
+        C::Invalid { message } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_write",
+                "detail": message,
+            })),
+        ),
         C::Shutdown => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -3160,6 +3167,7 @@ fn control_propose_err(e: crate::yrp::runtime::YrpProposeError) -> AppError {
             StatusCode::SERVICE_UNAVAILABLE,
             format!("control plane unavailable: {m}"),
         ),
+        E::Invalid(m) => app_error(StatusCode::BAD_REQUEST, m),
     }
 }
 

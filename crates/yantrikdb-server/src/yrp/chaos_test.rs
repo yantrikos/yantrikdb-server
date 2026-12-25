@@ -585,3 +585,137 @@ async fn forgotten_content_leaves_every_node_from_backfill() {
     })
     .await;
 }
+
+async fn write_reaches_every_node(nodes: &[&TestNode], key: &str, seed: f32) {
+    let emb = embedding(seed);
+    let (rid, _) = keyed_write_until_accepted(nodes, key, &format!("text {key}"), &emb).await;
+    for n in nodes {
+        wait_for_recall(n, &emb, &rid).await;
+    }
+}
+
+/// A write the engine cannot take is refused with a reason, before it is in
+/// the log. In the log it would stop every node, and again after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unusable_write_is_refused_and_the_cluster_goes_on() {
+    let _serial = serial_guard().await;
+    let (live, _tmps) = spawn_cluster(3, ClusterSpec::default()).await;
+    let all: Vec<&TestNode> = live.iter().collect();
+    write_reaches_every_node(&all, "before", 1.0).await;
+    let leader = all[wait_leader(&all).await];
+
+    let mut too_large = embedding(2.0);
+    too_large[7] = json!(1e300); // infinite as f32
+    let bad = [
+        ("a short vector", json!({ "embedding": [0.1, 0.2] })),
+        ("an empty vector", json!({ "embedding": [] })),
+        ("no vector", json!({})),
+        ("an infinite value", json!({ "embedding": too_large })),
+        (
+            "our own marker",
+            json!({ "text": "", "embedding": vec![0.0; 384], "metadata": { "_redacted": true } }),
+        ),
+    ];
+    for (what, fields) in bad {
+        for key in [None, Some("bad-key")] {
+            let mut body = json!({ "text": "unusable" });
+            for (k, v) in fields.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            if let Some(key) = key {
+                body["idempotency_key"] = json!(key);
+            }
+            let (st, resp) = post_json(leader, "/v1/remember", &body).await;
+            if key.is_some() && what == "no vector" {
+                // Refused earlier, by the keyed path itself.
+                assert_eq!(st, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+                continue;
+            }
+            assert_eq!(st, reqwest::StatusCode::BAD_REQUEST, "{what}: {resp}");
+            assert_eq!(resp["error"], "invalid_write", "{what}: {resp}");
+        }
+    }
+    // A batch with one of them.
+    let batch = json!({ "memories": [{ "text": "x", "embedding": [0.5] }] });
+    let (st, _) = post_json(leader, "/v1/remember/batch", &batch).await;
+    assert_eq!(st, reqwest::StatusCode::BAD_REQUEST);
+    // Metadata nested as deep as a request can carry sits deeper in the log.
+    let mut only_the_log_minds = 0;
+    for depth in 120..=128 {
+        let mut nested = json!({});
+        for _ in 0..depth {
+            nested = json!({ "a": nested });
+        }
+        let body = json!({ "text": "deep", "embedding": embedding(5.0), "metadata": nested });
+        let (st, resp) = post_json(leader, "/v1/remember", &body).await;
+        assert!(st.as_u16() < 500, "depth {depth}: {st} {resp}");
+        if resp["error"] == "invalid_write" {
+            only_the_log_minds += 1;
+        }
+        // This test's own client could not read such a memory back.
+        if st == reqwest::StatusCode::OK {
+            forget_until_accepted(&all, resp["rid"].as_str().unwrap()).await;
+        }
+    }
+    assert!(
+        only_the_log_minds > 0,
+        "the case this is about did not occur"
+    );
+    write_reaches_every_node(&all, "after", 60.0).await;
+}
+
+/// The same entries in the log of a cluster that took them before the check
+/// existed. They stopped it; with this version it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_goes_on_past_an_entry_nobody_can_apply() {
+    use crate::commit::{MemoryMutation, OpId, TenantId};
+    let _serial = serial_guard().await;
+    let (mut live, _tmps) = spawn_cluster(3, ClusterSpec::default()).await;
+    let all: Vec<&TestNode> = live.iter().collect();
+    write_reaches_every_node(&all, "before", 1.0).await;
+    let leader = all[wait_leader(&all).await];
+    let tenant = leader
+        .state
+        .control
+        .lock()
+        .get_database(TENANT)
+        .unwrap()
+        .unwrap()
+        .id;
+    for (i, vector) in [None, Some(vec![0.1, 0.2])].into_iter().enumerate() {
+        let op = crate::yrp::op::YrpOp {
+            tenant_id: TenantId::new(tenant),
+            op_id: OpId::new_random(),
+            mutation: MemoryMutation::UpsertMemory {
+                rid: format!("unusable-{i}"),
+                text: "unusable".into(),
+                memory_type: "semantic".into(),
+                importance: 0.5,
+                valence: 0.0,
+                half_life: 168.0,
+                metadata: json!({}),
+                namespace: "default".into(),
+                certainty: 1.0,
+                domain: "".into(),
+                source: "user".into(),
+                emotional_state: None,
+                embedding: vector,
+                extracted_entities: vec![],
+                created_at_unix_micros: Some(1),
+                embedding_model: Some("default".into()),
+            },
+            idempotency_key: None,
+        };
+        let answer = leader
+            .handle
+            .propose_encoded(900 + i as u64, op.encode().unwrap())
+            .await;
+        assert!(answer.is_err(), "a skipped write must not be confirmed");
+    }
+    write_reaches_every_node(&all, "after", 60.0).await;
+
+    let node = live.remove(0).kill().await.restart().await;
+    live.push(node);
+    let all: Vec<&TestNode> = live.iter().collect();
+    write_reaches_every_node(&all, "after a restart", 90.0).await;
+}

@@ -36,6 +36,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -73,6 +74,14 @@ pub enum ApplyError {
     /// risk and shut down the node rather than continuing.
     #[error("engine apply failed: {message}")]
     EngineFailure { message: String },
+
+    /// No node can apply this entry, now or later: it carries no usable
+    /// vector. New writes are checked before they enter a log
+    /// ([`Applier::check`]); an entry like this was logged before that check
+    /// existed. A replicated log skips it, because stopping on it stops every
+    /// node, and again after every restart.
+    #[error("the entry can never be applied: {reason}")]
+    Invalid { reason: String },
 }
 
 impl ApplyError {
@@ -82,6 +91,7 @@ impl ApplyError {
             ApplyError::NotYetWired { .. } => "not_yet_wired",
             ApplyError::AlreadyApplied { .. } => "already_applied",
             ApplyError::EngineFailure { .. } => "engine_failure",
+            ApplyError::Invalid { .. } => "invalid",
         }
     }
 
@@ -122,6 +132,47 @@ pub trait Applier: Send + Sync {
     /// for `tenant_id`. Returns 0 if no entries have been applied.
     /// Used by snapshot/replay code to skip already-applied entries.
     async fn applied_high_watermark(&self, tenant_id: TenantId) -> Result<u64, ApplyError>;
+
+    /// Whether `apply` would refuse this mutation for what it contains.
+    /// Asked before the mutation enters a log: once it is in, a refusal comes
+    /// too late, because the entry stays. `Err` is a reason for the client.
+    async fn check(&self, _tenant_id: TenantId, _mutation: &MemoryMutation) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// What the engine would refuse about a mutation's content, except for the
+/// length of the vector, which depends on the database.
+fn content_error(mutation: &MemoryMutation) -> Option<String> {
+    let MemoryMutation::UpsertMemory {
+        embedding,
+        importance,
+        valence,
+        half_life,
+        certainty,
+        ..
+    } = mutation
+    else {
+        return None;
+    };
+    let Some(embedding) = embedding else {
+        return Some(
+            "the memory has no embedding, and the server has no embedder to compute one".into(),
+        );
+    };
+    if embedding.iter().any(|x| !x.is_finite()) {
+        return Some("the embedding contains a value that is not a finite number".into());
+    }
+    let scalars = [
+        ("importance", importance),
+        ("valence", valence),
+        ("half_life", half_life),
+        ("certainty", certainty),
+    ];
+    scalars
+        .iter()
+        .find(|(_, v)| !v.is_finite())
+        .map(|(name, _)| format!("{name} is not a finite number"))
 }
 
 /// In-memory replay-detection LocalApplier scaffold.
@@ -228,6 +279,7 @@ pub trait EngineResolver: Send + Sync {
 pub struct EngineApplier {
     resolver: Arc<dyn EngineResolver>,
     seen: Arc<Mutex<HashSet<(TenantId, u64)>>>,
+    patience: Duration,
 }
 
 impl EngineApplier {
@@ -235,7 +287,17 @@ impl EngineApplier {
         Self {
             resolver,
             seen: Arc::new(Mutex::new(HashSet::new())),
+            patience: Duration::ZERO,
         }
+    }
+
+    /// How long to wait out an engine that is busy (its write buffer is full,
+    /// or it is re-embedding) before `apply` fails. A single node answers the
+    /// client at once. On a replicated log the entry is already committed and
+    /// a failed apply stops the node, so it waits.
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
     }
 }
 
@@ -262,11 +324,12 @@ impl Applier for EngineApplier {
 
         let engine = self.resolver.resolve(tenant_id)?;
         let mutation = mutation.clone();
+        let patience = self.patience;
 
         // Engine API is sync (parking_lot internal). Don't hold a tokio
         // worker across SQLite + HNSW work.
         let result = tokio::task::spawn_blocking(move || -> Result<(), ApplyError> {
-            apply_to_engine(&engine, log_index, &mutation)
+            apply_to_engine(&engine, log_index, &mutation, patience)
         })
         .await
         .map_err(|e| ApplyError::EngineFailure {
@@ -274,6 +337,34 @@ impl Applier for EngineApplier {
         })?;
 
         result
+    }
+
+    async fn check(&self, tenant_id: TenantId, mutation: &MemoryMutation) -> Result<(), String> {
+        if mutation.is_redacted() {
+            return Err("metadata uses the reserved key `_redacted`".into());
+        }
+        if let Some(reason) = content_error(mutation) {
+            return Err(reason);
+        }
+        let MemoryMutation::UpsertMemory {
+            embedding: Some(embedding),
+            ..
+        } = mutation
+        else {
+            return Ok(());
+        };
+        let own = self
+            .resolver
+            .resolve(tenant_id)
+            .map_err(|e| e.to_string())?
+            .embedding_dim();
+        if embedding.len() != own {
+            return Err(format!(
+                "the embedding has {} dimensions, this database uses {own}",
+                embedding.len()
+            ));
+        }
+        Ok(())
     }
 
     async fn applied_high_watermark(&self, tenant_id: TenantId) -> Result<u64, ApplyError> {
@@ -287,6 +378,65 @@ impl Applier for EngineApplier {
     }
 }
 
+/// Repeat a call the engine refuses only for the moment.
+fn wait_out<T>(
+    patience: Duration,
+    call: impl Fn() -> Result<T, yantrikdb::YantrikDbError>,
+) -> Result<T, yantrikdb::YantrikDbError> {
+    use yantrikdb::YantrikDbError as E;
+    let deadline = Instant::now() + patience;
+    loop {
+        match call() {
+            Err(
+                e @ (E::Backpressure { .. }
+                | E::DeterministicWriteDeferredDuringReembed { .. }
+                | E::ForgetDeferredDuringReembed { .. }),
+            ) if Instant::now() < deadline => {
+                tracing::debug!(error = %e, "engine is busy; applying again shortly");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The reason why a vector of this length can never go into this database, or
+/// `None` if it can.
+///
+/// A different length can also mean that this node is configured with another
+/// dimension than its peers. Then every entry is foreign to it, and skipping
+/// them would lose everything without a sound, so that is a failure. The two
+/// are told apart by what the database holds: vectors of its own length can
+/// only have come from entries that fit.
+fn foreign_dimension(engine: &YantrikDB, len: usize) -> Result<Option<String>, ApplyError> {
+    let own = engine.embedding_dim();
+    if len == own {
+        return Ok(None);
+    }
+    let reason = format!("the embedding has {len} dimensions, this database uses {own}");
+    let holds_vectors: bool = engine
+        .conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE embedding IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| ApplyError::EngineFailure {
+            message: format!("{reason}; reading the database failed: {e}"),
+        })?;
+    if holds_vectors || std::env::var("YANTRIKDB_YRP_SKIP_INVALID").as_deref() == Ok("1") {
+        return Ok(Some(reason));
+    }
+    Err(ApplyError::EngineFailure {
+        message: format!(
+            "{reason}, and holds no vectors yet that would show which is right. If this \
+             node's dimension is configured differently from its peers', correct it. If all \
+             nodes report this entry, the write was wrong: start them once with \
+             YANTRIKDB_YRP_SKIP_INVALID=1"
+        ),
+    })
+}
+
 /// Dispatch a single mutation against the engine. Pulled out as a free
 /// function so test mocks can call it without spinning up a tokio
 /// runtime, and so the dispatch logic is testable in isolation.
@@ -294,11 +444,15 @@ fn apply_to_engine(
     engine: &YantrikDB,
     log_index: u64,
     mutation: &MemoryMutation,
+    patience: Duration,
 ) -> Result<(), ApplyError> {
     // The memory was forgotten and its content removed from the log before
     // this node got here. The forget follows further up the log.
     if mutation.is_redacted() {
         return Ok(());
+    }
+    if let Some(reason) = content_error(mutation) {
+        return Err(ApplyError::Invalid { reason });
     }
     match mutation {
         MemoryMutation::UpsertMemory {
@@ -319,15 +473,10 @@ fn apply_to_engine(
             created_at_unix_micros,
             embedding_model,
         } => {
-            let emb = embedding
-                .as_deref()
-                .ok_or_else(|| ApplyError::EngineFailure {
-                    message: format!(
-                        "UpsertMemory rid={} missing embedding — leader did not materialize \
-                     before commit (PR 6.2 contract violation)",
-                        rid
-                    ),
-                })?;
+            let emb = embedding.as_deref().unwrap_or_default();
+            if let Some(reason) = foreign_dimension(engine, emb.len())? {
+                return Err(ApplyError::Invalid { reason });
+            }
             let entities_ref: Vec<&str> = extracted_entities.iter().map(String::as_str).collect();
             let created_at = created_at_unix_micros.unwrap_or(0);
             let model = embedding_model.as_deref().unwrap_or("default");
@@ -346,8 +495,8 @@ fn apply_to_engine(
             // soft failure. `Admitted` says "already admitted upstream, do not
             // re-gate". A genuine ORIGIN write (a new write, not a replicated
             // apply) must NOT use this path.
-            engine
-                .record_with_rid(
+            wait_out(patience, || {
+                engine.record_with_rid(
                     rid,
                     text,
                     memory_type,
@@ -367,9 +516,10 @@ fn apply_to_engine(
                     Some(log_index),
                     yantrikdb::provenance::WriteAdmission::Admitted,
                 )
-                .map_err(|e| ApplyError::EngineFailure {
-                    message: format!("record_with_rid({rid}): {e}"),
-                })?;
+            })
+            .map_err(|e| ApplyError::EngineFailure {
+                message: format!("record_with_rid({rid}): {e}"),
+            })?;
             Ok(())
         }
         MemoryMutation::TombstoneMemory {
@@ -393,17 +543,18 @@ fn apply_to_engine(
             } else {
                 namespace.as_str()
             };
-            engine
-                .tombstone_with_rid(
+            wait_out(patience, || {
+                engine.tombstone_with_rid(
                     rid,
                     ns,
                     reason.as_deref(),
                     *requested_at_unix_micros,
                     Some(log_index),
                 )
-                .map_err(|e| ApplyError::EngineFailure {
-                    message: format!("tombstone_with_rid({rid}): {e}"),
-                })?;
+            })
+            .map_err(|e| ApplyError::EngineFailure {
+                message: format!("tombstone_with_rid({rid}): {e}"),
+            })?;
             Ok(())
         }
         MemoryMutation::UpsertEntityEdge {

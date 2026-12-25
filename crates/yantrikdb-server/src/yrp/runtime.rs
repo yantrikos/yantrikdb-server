@@ -86,6 +86,8 @@ pub enum YrpProposeError {
     },
     Timeout,
     Unavailable(String),
+    /// Refused before it entered the log: no node could apply it.
+    Invalid(String),
 }
 
 /// Failures of a replicated control-plane write (RFC 029), richer than a
@@ -119,6 +121,8 @@ pub struct YrpHandle {
     /// Local commit log — the retained source of truth the backfill serve
     /// path joins against the outcome store (RFC 028 Phase C).
     local: Arc<dyn MutationCommitter>,
+    /// Asked whether a write can be applied before it is proposed.
+    applier: Arc<dyn Applier>,
     /// The node's control.db (RFC 029): read to allocate leader-assigned
     /// database ids before proposing a `CreateDatabase` control op.
     control: Arc<parking_lot::Mutex<crate::control::ControlDb>>,
@@ -310,7 +314,26 @@ impl YrpHandle {
                 "node quarantined: {reasons:?}"
             )));
         }
-        let bytes = op.encode().map_err(YrpProposeError::Unavailable)?;
+        // Once an entry is in the log, every node has to apply it. One that
+        // the engine refuses stops them all, so refuse it here. Reading it
+        // back covers what the log encoding cannot carry, such as metadata
+        // nested deeper than the decoder allows.
+        self.applier
+            .check(op.tenant_id, &op.mutation)
+            .await
+            .map_err(YrpProposeError::Invalid)?;
+        let bytes = op.encode().map_err(YrpProposeError::Invalid)?;
+        YrpOp::decode(&bytes).map_err(YrpProposeError::Invalid)?;
+        self.propose_encoded(key, bytes).await
+    }
+
+    /// Propose an op without checking it. Only for ops that were checked, and
+    /// for tests that need an entry an older version let through.
+    pub(super) async fn propose_encoded(
+        &self,
+        key: u64,
+        bytes: Vec<u8>,
+    ) -> Result<AppliedOutcome, YrpProposeError> {
         let (tx, rx) = oneshot::channel();
         self.owner_tx
             .send(DriverEvent::Propose {
@@ -830,6 +853,7 @@ pub fn spawn(
         peer_http,
         cluster_secret: cfg.cluster_secret.clone(),
         local: local.clone(),
+        applier: applier.clone(),
         control: control.clone(),
         control_propose_lock: tokio::sync::Mutex::new(()),
         quarantine: std::sync::RwLock::new(None),
@@ -1149,6 +1173,7 @@ pub fn propose_err_to_commit(e: YrpProposeError, op_id: OpId) -> CommitError {
         },
         YrpProposeError::Timeout => CommitError::CommitTimeout { op_id },
         YrpProposeError::Unavailable(m) => CommitError::StorageFailure { message: m },
+        YrpProposeError::Invalid(m) => CommitError::Invalid { message: m },
     }
 }
 

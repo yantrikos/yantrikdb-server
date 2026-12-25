@@ -345,7 +345,21 @@ impl ApplySink for EngineApplySink {
             }
             Payload::Op(b) => b,
         };
-        let op = YrpOp::decode(bytes)?;
+        let op = match YrpOp::decode(bytes) {
+            Ok(op) => op,
+            Err(e) if std::env::var("YANTRIKDB_YRP_SKIP_INVALID").as_deref() == Ok("1") => {
+                tracing::error!(index, error = %e, "skipping an unreadable log entry");
+                return self.outcomes.advance(index);
+            }
+            // Not skipped by itself: it may come from a newer version that
+            // this node has to be updated to.
+            Err(e) => {
+                return Err(format!(
+                    "log entry {index} is unreadable: {e}. If all nodes run the same version \
+                     and report this entry, start them once with YANTRIKDB_YRP_SKIP_INVALID=1"
+                ))
+            }
+        };
 
         // Step 1 — durable commit-log append, exactly-once on (tenant, op_id).
         let receipt = match self
@@ -380,6 +394,18 @@ impl ApplySink for EngineApplySink {
                     index,
                     "YRP apply: mutation not yet wired to engine"
                 );
+            }
+            // Every node decides this the same way, from the entry alone. No
+            // outcome row: nothing was written, so nobody may be told it was.
+            Err(ApplyError::Invalid { reason }) => {
+                tracing::error!(
+                    index,
+                    tenant_id = op.tenant_id.0,
+                    op_id = %op.op_id,
+                    reason,
+                    "skipping a log entry that no node can apply; its write was never stored"
+                );
+                return self.outcomes.advance(index);
             }
             Err(e) => return Err(format!("engine apply at {index}: {e}")),
         }

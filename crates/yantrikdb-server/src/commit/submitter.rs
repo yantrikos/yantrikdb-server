@@ -118,6 +118,10 @@ impl Submitter for LocalSqliteSubmitter {
         opts: CommitOptions,
     ) -> Result<CommitReceipt, CommitError> {
         let wait_for_apply = opts.wait_for_apply;
+        self.applier
+            .check(tenant_id, &mutation)
+            .await
+            .map_err(|message| CommitError::Invalid { message })?;
         let receipt = self
             .committer
             .commit(tenant_id, mutation.clone(), opts)

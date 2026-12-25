@@ -5,6 +5,17 @@ All notable changes to `yantrikdb-server` are recorded here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The consolidation worker no longer starts on replicated nodes (#122).** When YRP or Raft replication
+  is active, each node holds the same replicated log but not the same local view at the same moment, so
+  per-node consolidation merged different record pairs on different nodes and the replicas diverged. The
+  worker now stays off for the life of the process on any replicated node, and the server logs once at
+  startup that it is off and why. Single-node behaviour is unchanged. Leader-only replicated consolidation
+  is a later step, after the engine's deterministic correction command.
+
 ## [0.24.0] — 2026-12-14
 
 Engine pin `0.27.0` → **`0.29.0`**, pinned to the commit tag v0.29.0 names (`6bdb2c5`). This crosses two

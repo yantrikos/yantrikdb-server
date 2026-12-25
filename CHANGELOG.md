@@ -37,6 +37,12 @@ Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`
 
 ### Fixed
 
+- **A YRP node that was down for a while catches up.** Messages between nodes shared the 64 KiB limit for client
+  requests. The leader sends a node everything it missed, so after about ten memories of 384 dimensions that
+  message was refused, and it was sent again and refused again from then on. The node stayed behind, a quarantined
+  node could not rejoin, and a single memory above the limit was never replicated. Nothing was logged. Peer
+  messages now have their own limit, a backlog goes out in portions of 1 MiB, and a node that refuses messages is
+  reported in the log. **Update all nodes:** the limit is on the receiving side.
 - **The server logs again when `RUST_LOG` is not set.** The default filter named the package
   (`yantrikdb_server`) instead of the binary (`yantrikdb`), so nothing was printed, not even warnings. If you set
   `RUST_LOG=yantrikdb_server=info` yourself, as the example compose files did, change it to `yantrikdb=info`.

@@ -1248,7 +1248,7 @@ async fn remember_with_idempotency_yrp(
 async fn yrp_msg(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> AppResult {
     let Some(yrp) = &state.yrp else {
         return Err(app_error(StatusCode::NOT_FOUND, "yrp mode not enabled"));
@@ -1265,6 +1265,10 @@ async fn yrp_msg(
             ));
         }
     }
+    // Read only now, so that a large body is taken from a peer and nobody else.
+    let body = axum::body::to_bytes(body, crate::yrp::transport::MAX_PEER_MESSAGE_BYTES)
+        .await
+        .map_err(|e| app_error(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()))?;
     let (from, msg) = crate::yrp::transport::decode_envelope(&body)
         .map_err(|e| app_error(StatusCode::BAD_REQUEST, e))?;
     // Chaos gate (RFC 010 PR-5 registry, codex D1): faults are evaluated
@@ -6903,8 +6907,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/databases", get(list_databases))
         .route("/v1/cluster", get(cluster_status))
         .route("/v1/cluster/promote", post(cluster_promote))
-        // RFC 028: YRP peer wire (bincode envelope; cluster-secret gated)
-        .route("/v1/yrp/msg", post(yrp_msg))
         // RFC 028 Phase C: engine backfill for beyond-GC stragglers
         .route("/v1/yrp/backfill", post(yrp_backfill))
         // Admin studio: aggregated cluster topology + the embedded console
@@ -7012,6 +7014,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(tower_http::limit::RequestBodyLimitLayer::new(body_limit))
         .with_state(state.clone())
         .merge(principal_auth_router)
+        // RFC 028: YRP peer wire (bincode envelope; cluster-secret gated).
+        // Peer messages have their own, much higher limit, applied by the
+        // handler after it checked the cluster secret. Merged after the layer
+        // above so that the limit for clients does not apply: with it, a node
+        // that missed more than 64 KiB never caught up.
+        .merge(
+            Router::new()
+                .route("/v1/yrp/msg", post(yrp_msg))
+                .with_state(state.clone()),
+        )
         // RFC 031: pack UPLOAD needs a large body (packs are MB-scale), so it
         // rides its own router with a high limit, merged AFTER the 64KB layer
         // above so that cap does not apply to it. Every other route keeps the

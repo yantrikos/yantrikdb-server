@@ -182,6 +182,19 @@ async fn partition_and_heal_fences_stale_leader() {
     .await;
 }
 
+/// Whether the node kept a copy of its old state, as it does on entering
+/// quarantine.
+fn preserved_state(node: &TestNode) -> bool {
+    std::fs::read_dir(&node.data_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("yrp.preserved-")
+        })
+}
+
 /// Torn replication state boots QUARANTINED (fail closed, health says
 /// so), then rejoins via a quorum-authorized grant and resumes as a
 /// follower — the CT 141 posture, live end to end.
@@ -248,7 +261,9 @@ async fn torn_state_boots_quarantined_then_rejoins_via_grant() {
         assert_eq!(
             health["status"],
             json!("quarantined"),
-            "torn state must surface (and hold) as quarantine: {health}"
+            "torn state must surface (and hold) as quarantine: {health}
+             quarantine was entered at boot: {} (issue #117: if so, something              lifted it; if not, the state file was whole again at boot)",
+            preserved_state(&revived)
         );
     }
 
@@ -265,15 +280,10 @@ async fn torn_state_boots_quarantined_then_rejoins_via_grant() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     // Forensics preserved before resync (the automated CT 141 backup).
-    let preserved = std::fs::read_dir(&revived.data_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("yrp.preserved-")
-        });
-    assert!(preserved, "old state must be preserved before resync");
+    assert!(
+        preserved_state(&revived),
+        "old state must be preserved before resync"
+    );
 
     // Post-rejoin the node replicates live again.
     wait_for_recall(&revived, &emb, &rid_b).await;

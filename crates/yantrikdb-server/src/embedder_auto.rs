@@ -305,6 +305,14 @@ fn identify<'m>(
     Ok(StoreEvidence::Unidentified)
 }
 
+/// The first use downloads the model, before the server listens. On a slow
+/// line that takes minutes, so say what the start is waiting for; on stderr,
+/// like everything `docker logs` must show.
+fn fetch_default_model() -> yantrikdb::error::Result<yantrikdb::embedder::DownloadedEmbedder> {
+    eprintln!("[yantrikdb] embedding: loading {AUTO_MODEL} (downloaded on first use, about 28 MB)");
+    yantrikdb::embedder::DownloadedEmbedder::fetch(AUTO_MODEL)
+}
+
 /// What `auto` settled on for a data directory.
 pub struct Resolved {
     pub embedder: ServerEmbedder,
@@ -336,19 +344,15 @@ pub fn resolve(
             StoreRecord::Samples(samples) => {
                 let e = identify(&samples, || {
                     if loaded.is_none() {
-                        loaded = Some(
-                            yantrikdb::embedder::DownloadedEmbedder::fetch(AUTO_MODEL).map_err(
-                                |e| {
-                                    anyhow::anyhow!(
-                                        "embedding strategy \"auto\": database {:?} records no \
+                        loaded = Some(fetch_default_model().map_err(|e| {
+                            anyhow::anyhow!(
+                                "embedding strategy \"auto\": database {:?} records no \
                                          embedder, and {AUTO_MODEL}, which may have built it, \
                                          could not be loaded to check ({e}). Restore network \
                                          access to GitHub once, or copy the model cache.",
-                                        db.name
-                                    )
-                                },
-                            )?,
-                        );
+                                db.name
+                            )
+                        })?);
                     }
                     Ok(loaded.as_ref().expect("loaded above") as &dyn Embedder)
                 })?;
@@ -368,10 +372,7 @@ pub fn resolve(
 
     let decision = decide(&evidence, || {
         if loaded.is_none() {
-            loaded = Some(
-                yantrikdb::embedder::DownloadedEmbedder::fetch(AUTO_MODEL)
-                    .map_err(|e| e.to_string())?,
-            );
+            loaded = Some(fetch_default_model().map_err(|e| e.to_string())?);
         }
         Ok(())
     })?;
@@ -463,7 +464,7 @@ mod tests {
     fn existing_default_model_volume_keeps_it_and_never_falls_back() {
         let e = id(Some(AUTO_MODEL), dim8m());
         assert_eq!(
-            decide(&ev(&[e.clone()]), ok).unwrap().choice,
+            decide(&ev(std::slice::from_ref(&e)), ok).unwrap().choice,
             AutoChoice::Downloaded
         );
         // Offline with data built by the default model must refuse, not

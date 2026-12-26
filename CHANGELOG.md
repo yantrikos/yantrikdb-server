@@ -15,6 +15,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   starting. No data was lost. The server now finds the model by embedding some stored texts again and comparing the
   vectors, also in encrypted databases, so an affected data directory starts as it is. Vectors that neither model
   reproduces are still refused.
+- **The first start says that it is loading the embedding model.** The download happens before the server listens, and
+  on a slow line it looked like a hang.
 
 ## [0.25.0] — 2026-12-26
 

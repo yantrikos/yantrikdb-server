@@ -1545,6 +1545,14 @@ async fn run_server(mut cfg: ServerConfig) -> anyhow::Result<()> {
     // Ensure default database exists
     tenant_pool::ensure_default_database(&control, cfg.data_dir())?;
 
+    // Resolve master encryption key (auto-generates if needed). Before the
+    // embedder: `auto` may have to read stored vectors to choose it.
+    let master_key = cfg.encryption.resolve_key(&cfg.server.data_dir)?;
+
+    // Databases whose vectors proved which model built them, though they
+    // record none. Recorded in them at warm-up.
+    let mut proven: Vec<String> = Vec::new();
+
     // Initialize embedder based on config
     let embedder = match cfg.embedding.strategy {
         config::EmbeddingStrategy::Builtin => {
@@ -1566,7 +1574,13 @@ async fn run_server(mut cfg: ServerConfig) -> anyhow::Result<()> {
             // Decided from the data directory, before any tenant engine
             // opens: every tenant opens at one dimension, so it has to be
             // the one the existing databases were built at.
-            let (emb, dim) = embedder_auto::resolve(cfg.data_dir(), &control.list_databases()?)?;
+            let resolved = embedder_auto::resolve(
+                cfg.data_dir(),
+                &control.list_databases()?,
+                master_key.as_ref(),
+            )?;
+            proven = resolved.proven;
+            let (emb, dim) = (resolved.embedder, resolved.dim);
             if cfg.embedding.dim != dim {
                 tracing::info!(
                     configured_dim = cfg.embedding.dim,
@@ -1595,9 +1609,6 @@ async fn run_server(mut cfg: ServerConfig) -> anyhow::Result<()> {
             "ONNX Runtime: using ORT_DYLIB_PATH"
         );
     }
-
-    // Resolve master encryption key (auto-generates if needed)
-    let master_key = cfg.encryption.resolve_key(&cfg.server.data_dir)?;
 
     // Issue #3 (yantrikos/yantrikdb): users on Docker setups reported they
     // saw NO encryption-related output, leaving them unable to confirm
@@ -1648,12 +1659,20 @@ async fn run_server(mut cfg: ServerConfig) -> anyhow::Result<()> {
             for (i, db) in dbs.iter().enumerate() {
                 let t0 = std::time::Instant::now();
                 match pool.get_engine(db) {
-                    Ok(_) => tracing::info!(
-                        db = %db.name,
-                        progress = format!("{}/{}", i + 1, total),
-                        elapsed_ms = t0.elapsed().as_millis() as u64,
-                        "warmed engine"
-                    ),
+                    Ok(engine) => {
+                        if proven.contains(&db.name) {
+                            if let Err(e) = engine.adopt_embedder_identity() {
+                                // Not fatal: the next start proves it again.
+                                tracing::warn!(db = %db.name, error = %e, "could not record the embedder");
+                            }
+                        }
+                        tracing::info!(
+                            db = %db.name,
+                            progress = format!("{}/{}", i + 1, total),
+                            elapsed_ms = t0.elapsed().as_millis() as u64,
+                            "warmed engine"
+                        )
+                    }
                     Err(e) => tracing::warn!(
                         db = %db.name,
                         error = %e,

@@ -5,6 +5,17 @@ All notable changes to `yantrikdb-server` are recorded here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A server with `strategy = "auto"`, the Docker default, starts again after a restart.** Since 0.21.0 it refused
+  ("hold memories but record no embedder") if any database had been written to but not yet searched, because the
+  server computed the vectors and did not record which model made them. One such database kept the whole server from
+  starting. No data was lost. The server now finds the model by embedding some stored texts again and comparing the
+  vectors, also in encrypted databases, so an affected data directory starts as it is. Vectors that neither model
+  reproduces are still refused.
+
 ## [0.25.0] — 2026-12-26
 
 Engine pin `0.29.0` → **`0.31.0`**, at the commit tag v0.31.0 names (`1138027`). See the engine's notes for

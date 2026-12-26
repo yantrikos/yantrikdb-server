@@ -208,9 +208,10 @@ pub enum EmbeddingStrategy {
     ///   If the download fails (air-gapped host), it falls back to the
     ///   bundled `potion-base-2M` with a loud warning, so first start never
     ///   needs the network.
-    /// - Anything else (MiniLM stores, databases with memories but no
-    ///   recorded embedder, or a mix) refuses to start and names the
-    ///   explicit strategy to set.
+    /// - A database that records no embedder (written to, never searched) is
+    ///   identified by embedding stored texts again and comparing.
+    /// - Anything else (MiniLM stores, vectors that clients supplied, or a
+    ///   mix) refuses to start and names the explicit strategy to set.
     ///
     /// `dim` is ignored under `auto`; the resolved embedder decides it.
     Auto,

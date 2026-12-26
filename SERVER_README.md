@@ -2,7 +2,7 @@
 
 A cognitive memory database server with native wire protocol, HTTP gateway, built-in embeddings, automatic failover, and openraft-based replication.
 
-> **Status**: v0.25.0 — production-grade replication, multi-node failover, three binaries. See [CHANGELOG.md](CHANGELOG.md) for full release history.
+> **Status**: v0.25.1 — production-grade replication, multi-node failover, three binaries. See [CHANGELOG.md](CHANGELOG.md) for full release history.
 
 ## What it is
 
